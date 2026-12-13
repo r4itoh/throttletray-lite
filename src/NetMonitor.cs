@@ -591,6 +591,12 @@ namespace ThrottleTray
         public bool Blocked;        // Windows (or anti-cheat) refused a rule
         public bool Ruled;          // a rule is applied to it right now
         public string RuleApp;      // the rule that matches it (an exe name or a pattern), if any
+        public string Path = "";    // its program file, for the icon ("" if Windows won't say)
+        public int Kind = Background;   // which group of the list it goes in, as in Task Manager:
+
+        public const int App = 0;           // it has a window open
+        public const int Background = 1;    // any other program
+        public const int WindowsPart = 2;   // part of Windows: from the Windows folder, or one Windows needs
     }
 
     // A group of cores that share one L3 cache. On chips like the Ryzen 7950X3D one group has the
@@ -638,9 +644,30 @@ namespace ThrottleTray
         static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")]
         static extern int GetWindowThreadProcessId(IntPtr window, out int pid);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern int QueryDosDevice(string device, StringBuilder target, int max);
+        delegate bool WindowCallback(IntPtr window, IntPtr data);
+        [DllImport("user32.dll")]
+        static extern bool EnumWindows(WindowCallback callback, IntPtr data);
+        [DllImport("user32.dll")]
+        static extern bool IsWindowVisible(IntPtr window);
+        [DllImport("user32.dll")]
+        static extern IntPtr GetWindow(IntPtr window, int command);
+        [DllImport("user32.dll")]
+        static extern int GetWindowLong(IntPtr window, int index);
+        [DllImport("user32.dll")]
+        static extern int GetWindowTextLength(IntPtr window);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern int GetClassName(IntPtr window, StringBuilder name, int max);
+        [DllImport("dwmapi.dll")]
+        static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out int value, int size);
 
         [StructLayout(LayoutKind.Sequential)]
         struct PowerThrottling { public uint Version, ControlMask, StateMask; }
+
+        // SystemProcessIdInformation: a process's program path, read without opening the process.
+        [StructLayout(LayoutKind.Sequential)]
+        struct ProcessIdInfo { public IntPtr ProcessId; public ushort Length, MaximumLength; public IntPtr Buffer; }
 
         const int QueryLimited = 0x1000, SetInformation = 0x0200;
         public const int Idle = 0x40, BelowNormal = 0x4000, Normal = 0x20, AboveNormal = 0x8000, High = 0x80;
@@ -663,6 +690,7 @@ namespace ThrottleTray
             public ProcRule Match;      // the rule that matches it (worked out once per set of rules)
             public int MatchVersion = -1;
             public string Path;         // full path, read only when a rule needs it
+            public string Image;        // full path for the list (icon and group), read once without opening it
             public bool Blocked;
             public bool Saved;
             public int OrigClass;
@@ -896,6 +924,106 @@ namespace ThrottleTray
             return p.Path.Length > 0 ? p.Path : null;
         }
 
+        // The program path for the list, read once per process. Windows gives it without opening
+        // the process, so this never touches the game (anti-cheat) or needs admin rights.
+        static string ImageOf(Proc p)
+        {
+            if (p.Image != null) return p.Image.Length > 0 ? p.Image : null;
+            p.Image = "";
+            const int max = 4096;   // bytes
+            int size = Marshal.SizeOf(typeof(ProcessIdInfo));
+            IntPtr buffer = Marshal.AllocHGlobal(max), info = Marshal.AllocHGlobal(size);
+            try
+            {
+                ProcessIdInfo i = new ProcessIdInfo { ProcessId = new IntPtr(p.Id), MaximumLength = max, Buffer = buffer };
+                Marshal.StructureToPtr(i, info, false);
+                int returned;
+                if (NtQuerySystemInformation(88 /* SystemProcessIdInformation */, info, size, out returned) == 0)
+                {
+                    i = (ProcessIdInfo)Marshal.PtrToStructure(info, typeof(ProcessIdInfo));
+                    if (i.Length > 0) p.Image = DosPath(Marshal.PtrToStringUni(buffer, i.Length / 2)) ?? "";
+                }
+            }
+            finally { Marshal.FreeHGlobal(info); Marshal.FreeHGlobal(buffer); }
+            return p.Image.Length > 0 ? p.Image : null;
+        }
+
+        // "\Device\HarddiskVolume3\Windows\..." -> "C:\Windows\...". Drive letters are looked up
+        // again (at most every 30 seconds) when a path is on a drive not seen before.
+        static Dictionary<string, string> drives;
+        static DateTime drivesAt;
+        static string DosPath(string nt)
+        {
+            if (nt.StartsWith(@"\??\")) return nt.Substring(4);
+            for (int pass = 0; pass < 2; pass++)
+            {
+                if (drives == null || (pass == 1 && (DateTime.UtcNow - drivesAt).TotalSeconds >= 30))
+                {
+                    drives = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    drivesAt = DateTime.UtcNow;
+                    StringBuilder target = new StringBuilder(1024);
+                    for (char c = 'A'; c <= 'Z'; c++)
+                    {
+                        string letter = c + ":";
+                        if (QueryDosDevice(letter, target, target.Capacity) > 0) drives[target.ToString()] = letter;
+                    }
+                }
+                else if (pass == 1) break;
+                foreach (KeyValuePair<string, string> d in drives)
+                {
+                    if (nt.Length > d.Key.Length && nt[d.Key.Length] == '\\' && nt.StartsWith(d.Key, StringComparison.OrdinalIgnoreCase))
+                        return d.Value + nt.Substring(d.Key.Length);
+                }
+            }
+            return null;
+        }
+
+        static readonly string WindowsFolder = Environment.GetFolderPath(Environment.SpecialFolder.Windows).TrimEnd('\\') + "\\";
+        static readonly Dictionary<string, bool> fromMicrosoft = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+
+        // Part of Windows, for the list's groups: a Microsoft program in the Windows folder (drivers
+        // install their own services there too), Microsoft Defender, or one Windows needs.
+        static bool IsPartOfWindows(string key, string image)
+        {
+            if (image == null || WindowsApps.ContainsKey(key)) return true;
+            if (image.StartsWith(DefenderFolder, StringComparison.OrdinalIgnoreCase)) return true;
+            if (!image.StartsWith(WindowsFolder, StringComparison.OrdinalIgnoreCase)) return false;
+            bool ms;
+            if (!fromMicrosoft.TryGetValue(image, out ms))
+            {
+                try { ms = (FileVersionInfo.GetVersionInfo(image).CompanyName ?? "").StartsWith("Microsoft", StringComparison.OrdinalIgnoreCase); }
+                catch { ms = true; }   // can't read it: leave it with Windows
+                fromMicrosoft[image] = ms;
+            }
+            return ms;
+        }
+        static readonly string DefenderFolder = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), @"Microsoft\Windows Defender\");
+
+        // Processes with a window open on the desktop, the way Task Manager's "Apps" counts them:
+        // visible, top-level, with a title, and not hidden by Windows (cloaked) or the desktop itself.
+        public static Dictionary<int, bool> WindowedProcesses()
+        {
+            Dictionary<int, bool> pids = new Dictionary<int, bool>();
+            StringBuilder cls = new StringBuilder(64);
+            EnumWindows(delegate (IntPtr w, IntPtr data)
+            {
+                if (!IsWindowVisible(w) || GetWindow(w, 4 /* GW_OWNER */) != IntPtr.Zero) return true;
+                if ((GetWindowLong(w, -20 /* GWL_EXSTYLE */) & 0x80 /* WS_EX_TOOLWINDOW */) != 0) return true;
+                if (GetWindowTextLength(w) == 0) return true;
+                int cloaked;
+                if (DwmGetWindowAttribute(w, 14 /* DWMWA_CLOAKED */, out cloaked, 4) == 0 && cloaked != 0) return true;
+                cls.Length = 0;
+                GetClassName(w, cls, cls.Capacity);
+                string c = cls.ToString();
+                if (c == "Progman" || c == "WorkerW") return true;   // the desktop
+                int pid;
+                GetWindowThreadProcessId(w, out pid);
+                if (pid > 0) pids[pid] = true;
+                return true;
+            }, IntPtr.Zero);
+            return pids;
+        }
+
         static void ApplyRules(DateTime now)
         {
             foreach (Proc p in procs.Values)
@@ -1069,6 +1197,9 @@ namespace ThrottleTray
         {
             Dictionary<string, AppUse> apps = new Dictionary<string, AppUse>(StringComparer.OrdinalIgnoreCase);
             Dictionary<string, ulong> masks = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, bool> windowed = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, bool> notWindows = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<int, bool> withWindow = WindowedProcesses();
             foreach (Proc p in procs.Values)
             {
                 if (p.Id <= 0 || p.Name.Length == 0) continue;
@@ -1078,6 +1209,10 @@ namespace ThrottleTray
                     a = new AppUse { Name = p.Name, Priority = PriorityName(p.Base) };
                     apps[p.Key] = a;
                 }
+                string image = ImageOf(p);
+                if (image != null && a.Path.Length == 0) a.Path = image;
+                if (withWindow.ContainsKey(p.Id)) windowed[p.Key] = true;
+                if (!IsPartOfWindows(p.Key, image)) notWindows[p.Key] = true;
                 a.Cpu += p.Avg;
                 a.Memory += p.Memory;
                 a.Count++;
@@ -1107,6 +1242,10 @@ namespace ThrottleTray
             foreach (KeyValuePair<string, ulong> kv in masks)
             {
                 apps[kv.Key].Cores = kv.Value == ulong.MaxValue ? "Mixed" : (kv.Value & AllCores) == AllCores ? "All" : FormatCores(kv.Value);
+            }
+            foreach (KeyValuePair<string, AppUse> kv in apps)
+            {
+                kv.Value.Kind = windowed.ContainsKey(kv.Key) ? AppUse.App : notWindows.ContainsKey(kv.Key) ? AppUse.Background : AppUse.WindowsPart;
             }
             return new List<AppUse>(apps.Values);
         }
@@ -1196,6 +1335,82 @@ namespace ThrottleTray
         {
             if (box.IsHandleCreated) SendMessage(box.Handle, 0x1501, (IntPtr)1, text);
             box.HandleCreated += delegate { SendMessage(box.Handle, 0x1501, (IntPtr)1, text); };
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr SHGetFileInfo(string path, uint attributes, ref FileInfo info, int size, uint flags);
+        [DllImport("user32.dll")]
+        static extern bool DestroyIcon(IntPtr icon);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct FileInfo
+        {
+            public IntPtr Icon;
+            public int IconIndex;
+            public uint Attributes;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string DisplayName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 80)] public string TypeName;
+        }
+
+        // A program's small icon, as File Explorer shows it. With no path: Windows' plain program
+        // icon. Null if Windows has none.
+        public static System.Drawing.Bitmap SmallIcon(string path)
+        {
+            FileInfo info = new FileInfo();
+            uint flags = 0x100 /* SHGFI_ICON */ | 0x1 /* SHGFI_SMALLICON */, attributes = 0;
+            if (string.IsNullOrEmpty(path)) { path = ".exe"; flags |= 0x10 /* SHGFI_USEFILEATTRIBUTES */; attributes = 0x80 /* normal file */; }
+            if (SHGetFileInfo(path, attributes, ref info, Marshal.SizeOf(info), flags) == IntPtr.Zero || info.Icon == IntPtr.Zero) return null;
+            try
+            {
+                using (System.Drawing.Icon icon = System.Drawing.Icon.FromHandle(info.Icon)) return icon.ToBitmap();
+            }
+            finally { DestroyIcon(info.Icon); }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct ListGroup
+        {
+            public int Size, Mask;
+            public IntPtr Header; public int HeaderLength;
+            public IntPtr Footer; public int FooterLength;
+            public int GroupId, StateMask, State, Align;
+            public IntPtr Subtitle; public uint SubtitleLength;
+            public IntPtr Task; public uint TaskLength;
+            public IntPtr DescriptionTop; public uint DescriptionTopLength;
+            public IntPtr DescriptionBottom; public uint DescriptionBottomLength;
+            public int TitleImage, ExtendedImage, FirstItem;
+            public uint Items;
+            public IntPtr SubsetTitle; public uint SubsetTitleLength;
+        }
+
+        [DllImport("user32.dll")]
+        static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, ref ListGroup group);
+
+        static int GroupId(ListViewGroup group)
+        {
+            return (int)typeof(ListViewGroup).GetProperty("ID", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(group, null);
+        }
+
+        // Sets a list group's header and makes it collapsible (click its header to fold it away),
+        // collapsed or not. Done directly, because changing ListViewGroup.Header unfolds it again.
+        public static void SetGroup(ListView list, ListViewGroup group, string header, bool collapsed)
+        {
+            if (!list.IsHandleCreated) return;
+            ListGroup g = new ListGroup();
+            g.Size = Marshal.SizeOf(g);
+            g.Mask = 0x1 /* LVGF_HEADER */ | 0x4 /* LVGF_STATE */;
+            g.Header = Marshal.StringToHGlobalUni(header);
+            g.HeaderLength = header.Length;
+            g.StateMask = 0x1 /* LVGS_COLLAPSED */ | 0x8 /* LVGS_COLLAPSIBLE */;
+            g.State = 0x8 | (collapsed ? 0x1 : 0);
+            try { SendMessage(list.Handle, 0x1093 /* LVM_SETGROUPINFO */, (IntPtr)GroupId(group), ref g); }
+            finally { Marshal.FreeHGlobal(g.Header); }
+        }
+
+        public static bool IsGroupCollapsed(ListView list, ListViewGroup group)
+        {
+            if (!list.IsHandleCreated) return false;
+            return ((long)SendMessage(list.Handle, 0x105C /* LVM_GETGROUPSTATE */, (IntPtr)GroupId(group), (IntPtr)0x1) & 0x1) != 0;
         }
 
         // Stops a list from flickering when its numbers update.

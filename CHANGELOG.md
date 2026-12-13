@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-13
+
+### Added
+
+- **App icons** in the Processor tab's list.
+- **Groups** in the Processor tab, like in Task Manager: **Apps** (programs with a window open),
+  **Background apps** and **Windows processes**, each with a count. Click a group's header to fold
+  it away; folds are remembered, and Windows processes start folded. Searching opens every group.
+  Each group is sorted by the chosen column (busiest first to start with).
+
+### Changed
+
+- Ctrl+A in the Processor list selects only the apps that are showing, not the ones in folded groups.
+
 ## [1.4.2] - 2026-12-13
 
 ### Fixed
@@ -129,7 +143,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `ThrottleTrayLite-Setup.exe` installer: Start menu entry, optional start with Windows, and
   uninstall from Settings > Apps.
 
-[Unreleased]: https://github.com/r4itoh/throttletray-lite/compare/v1.4.2...HEAD
+[Unreleased]: https://github.com/r4itoh/throttletray-lite/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/r4itoh/throttletray-lite/compare/v1.4.2...v1.5.0
 [1.4.2]: https://github.com/r4itoh/throttletray-lite/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/r4itoh/throttletray-lite/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/r4itoh/throttletray-lite/compare/v1.3.2...v1.4.0

@@ -83,10 +83,19 @@ app or press Delete. It asks first, and it won't end apps Windows needs, such as
 
 ### The Processor tab
 
-The list shows every running app with its processor use (**CPU**, as a share of the whole
-processor), **Memory**, number of **Processes**, **Priority** and the **CPU cores** it may run on.
-It's sorted busiest first. Search, multi-select, Ctrl+A, End task and Delete work as on the Network
-tab.
+The list shows every running app, with its icon, its processor use (**CPU**, as a share of the
+whole processor), **Memory**, number of **Processes**, **Priority** and the **CPU cores** it may run
+on. Apps are grouped like in Task Manager:
+
+- **Apps**: programs with a window open.
+- **Background apps**: other programs, such as launchers, tray apps and driver services.
+- **Windows processes**: parts of Windows (Microsoft programs from the Windows folder, and Microsoft
+  Defender). This group starts folded away.
+
+Click a group's header to fold it away or open it again; ThrottleTray Lite remembers which groups
+are folded. Searching opens every group, so no match is hidden. Each group is sorted busiest first;
+click a column to sort by it instead. Search, multi-select, Ctrl+A (everything that isn't folded
+away), End task and Delete work as on the Network tab.
 
 To give apps a rule:
 
@@ -158,8 +167,9 @@ settings and every limit it set.
 - The Processor tab reads every process's processor time once a second with the same Windows call
   Task Manager uses, and makes changes with Windows' documented process functions
   (`SetPriorityClass`, `SetProcessAffinityMask` and `SetProcessInformation` for efficiency mode).
-  Power plans are switched with Windows' own `powercfg`. The code is in the `Processor` class of
-  [src/NetMonitor.cs](src/NetMonitor.cs).
+  Power plans are switched with Windows' own `powercfg`. Each app's program path, for its icon and
+  group, is asked from Windows without opening the app, so games with anti-cheat aren't touched.
+  The code is in the `Processor` class of [src/NetMonitor.cs](src/NetMonitor.cs).
 - Settings, including your pool and processor rules, are saved in
   `%ProgramData%\ThrottleTray Lite\settings.json`.
 - The app installs to `C:\Program Files\ThrottleTray Lite`. "Start with Windows" is a scheduled

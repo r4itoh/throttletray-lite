@@ -39,6 +39,10 @@ $script:monitorOn      = $false
 # The Processor tab
 $script:CpuColumns     = 'App', 'CPU', 'Memory', 'Processes', 'Priority', 'CPU cores', 'Rule', 'When'
 $script:cpuRows        = @{}                        # lower-case exe name -> its row in the Processor list
+$script:CpuGroupKeys   = 'apps', 'background', 'windows'                     # the list's groups, by AppUse.Kind
+$script:CpuGroupNames  = 'Apps', 'Background apps', 'Windows processes'
+$script:cpuGroupState  = @('', '', '')               # what each group's header and fold were last set to
+$script:cpuIconPath    = @{}                        # lower-case exe name -> the program file its icon came from
 $script:PriorityClasses = [ordered]@{ Idle = 0x40; BelowNormal = 0x4000; Normal = 0x20; AboveNormal = 0x8000; High = 0x80 }
 $script:PriorityLabels = [ordered]@{ '' = "Don't change"; Idle = 'Low'; BelowNormal = 'Below normal'; Normal = 'Normal'; AboveNormal = 'Above normal'; High = 'High' }
 $script:LassoConfig    = Join-Path $env:ProgramData 'ProcessLasso\config\prolasso.ini'
@@ -94,7 +98,7 @@ function Read-Config {
     # back to afterwards, kept here so it's put back even if ThrottleTray Lite was closed meanwhile.
     $cfg = [pscustomobject]@{ PriorityApp = 'VALORANT-Win64-Shipping.exe'; TagPriority = $true; Rules = @()
                               PoolDownMbps = 0.0; PoolUpMbps = 0.0; PoolTestedAt = ''
-                              CpuRules = @(); AutoBalance = $true; GamePlan = ''; PlanBefore = '' }
+                              CpuRules = @(); AutoBalance = $true; GamePlan = ''; PlanBefore = ''; CpuFolded = @('windows') }
     if (Test-Path -LiteralPath $script:ConfigPath) {
         try {
             $j = Get-Content -LiteralPath $script:ConfigPath -Raw | ConvertFrom-Json
@@ -112,6 +116,7 @@ function Read-Config {
             if ($null -ne $j.AutoBalance) { $cfg.AutoBalance = [bool]$j.AutoBalance }
             if ($j.GamePlan) { $cfg.GamePlan = [string]$j.GamePlan }
             if ($j.PlanBefore) { $cfg.PlanBefore = [string]$j.PlanBefore }
+            if ($null -ne $j.CpuFolded) { $folded = @($j.CpuFolded | ForEach-Object { [string]$_ }); $cfg.CpuFolded = @($script:CpuGroupKeys | Where-Object { $_ -in $folded }) }
             $cfg.CpuRules = @(foreach ($r in @($j.CpuRules)) {
                 if (-not ($r -and $r.App)) { continue }
                 $pri = if ([string]$r.Priority -in $script:PriorityClasses.Keys) { [string]$r.Priority } else { '' }
@@ -131,7 +136,8 @@ function Save-Config($Cfg) {
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
     $out = [ordered]@{ PriorityApp = $Cfg.PriorityApp; TagPriority = [bool]$Cfg.TagPriority; Rules = @($Cfg.Rules)
                        PoolDownMbps = [double]$Cfg.PoolDownMbps; PoolUpMbps = [double]$Cfg.PoolUpMbps; PoolTestedAt = [string]$Cfg.PoolTestedAt
-                       CpuRules = @($Cfg.CpuRules); AutoBalance = [bool]$Cfg.AutoBalance; GamePlan = [string]$Cfg.GamePlan; PlanBefore = [string]$Cfg.PlanBefore }
+                       CpuRules = @($Cfg.CpuRules); AutoBalance = [bool]$Cfg.AutoBalance; GamePlan = [string]$Cfg.GamePlan; PlanBefore = [string]$Cfg.PlanBefore
+                       CpuFolded = @($Cfg.CpuFolded) }
     ConvertTo-Json -InputObject $out -Depth 4 | Set-Content -LiteralPath $script:ConfigPath -Encoding UTF8
 }
 
@@ -716,7 +722,59 @@ function Update-CpuFilter {
         }
         $list.Sort()
     } finally { $list.EndUpdate() }
+    Update-CpuGroups
     Update-CpuMatchCount
+}
+
+# The icon of a program file, kept in the list's image list (apps from the same file share it).
+# Windows' plain program icon when there's no path.
+function Get-CpuIconKey([string]$Path) {
+    $key = if ($Path) { $Path.ToLowerInvariant() } else { '*' }
+    if (-not $script:cpuIcons.Images.ContainsKey($key)) {
+        $bmp = try { [ThrottleTray.Ui]::SmallIcon($Path) } catch { $null }
+        if (-not $bmp) { if ($key -eq '*') { return '' } else { return (Get-CpuIconKey '') } }
+        $script:cpuIcons.Images.Add($key, $bmp)
+    }
+    $key
+}
+
+function Test-CpuFolded([int]$Kind) { $script:CpuGroupKeys[$Kind] -in @($script:cfg.CpuFolded) }
+
+# Group headers with their counts ("Background apps (28)"), and which groups are folded away.
+# Clicking a group's header folds it, and that's saved. While searching every group is open, so
+# no match is hidden. Headers are set directly: ListViewGroup.Header would unfold the group.
+function Update-CpuGroups([switch]$Force) {
+    $list = $script:cpuList
+    if (-not $list -or -not $list.IsHandleCreated) { return }
+    $searching = $script:cpuSearch -and [bool]$script:cpuSearch.Text.Trim()
+    if (-not $script:cpuGroupsSet) { $Force = $true }   # a new list: set every group before reading folds back
+    if (-not $searching -and -not $Force) {
+        # A group the user clicked is one whose fold isn't what this last set it to.
+        $folded = @($script:cfg.CpuFolded)
+        $changed = $false
+        for ($k = 0; $k -lt 3; $k++) {
+            $now = [ThrottleTray.Ui]::IsGroupCollapsed($list, $script:cpuGroups[$k])
+            if ($now -eq $script:cpuGroupState[$k].EndsWith('|True')) { continue }
+            $changed = $true
+            $folded = if ($now) { @($folded) + $script:CpuGroupKeys[$k] } else { @($folded | Where-Object { $_ -ne $script:CpuGroupKeys[$k] }) }
+        }
+        if ($changed) {
+            $script:cfg.CpuFolded = @($script:CpuGroupKeys | Where-Object { $_ -in $folded })
+            if ($script:canEdit) { try { Save-Config $script:cfg } catch { } }
+        }
+    }
+    $counts = @(0, 0, 0)
+    foreach ($item in $list.Items) { $k = [array]::IndexOf($script:cpuGroups, $item.Group); if ($k -ge 0) { $counts[$k]++ } }
+    for ($k = 0; $k -lt 3; $k++) {
+        $header = "$($script:CpuGroupNames[$k]) ($($counts[$k]))"
+        $fold = (-not $searching) -and (Test-CpuFolded $k)
+        $state = "$header|$fold"
+        if ($Force -or $script:cpuGroupState[$k] -ne $state) {
+            [ThrottleTray.Ui]::SetGroup($list, $script:cpuGroups[$k], $header, $fold)
+            $script:cpuGroupState[$k] = $state
+        }
+    }
+    $script:cpuGroupsSet = $true
 }
 
 function Update-CpuSortArrows {
@@ -748,11 +806,18 @@ function Update-CpuList {
             $key = $a.Name.ToLowerInvariant()
             $seen[$key] = $true
             $item = $script:cpuRows[$key]
+            $group = $script:cpuGroups[[int]$a.Kind]
             if (-not $item) {
                 $item = New-Object Windows.Forms.ListViewItem($a.Name)
                 for ($i = 1; $i -lt $script:CpuColumns.Count; $i++) { [void]$item.SubItems.Add('') }
+                $item.Group = $group
                 $script:cpuRows[$key] = $item
                 if (Test-CpuRowMatch $item) { [void]$list.Items.Add($item) }
+            } elseif ($item.Group -ne $group) { $item.Group = $group }   # e.g. it opened or closed its window
+            $path = [string]$a.Path
+            if (-not $item.ImageKey -or ($path -and $script:cpuIconPath[$key] -ne $path)) {
+                $item.ImageKey = Get-CpuIconKey $path
+                $script:cpuIconPath[$key] = $path
             }
             Set-Cell $item 1 (Format-Cpu $a.Cpu) ([double]$a.Cpu)
             Set-Cell $item 2 (Format-Size $a.Memory) ([double]$a.Memory)
@@ -786,10 +851,13 @@ function Update-CpuList {
             if ($seen.ContainsKey($key)) { continue }
             $old = $script:cpuRows[$key]
             if ($old.ListView) { $list.Items.Remove($old) }
+            $old.Group = $null
             $script:cpuRows.Remove($key)
+            $script:cpuIconPath.Remove($key)
         }
         $list.Sort()
     } finally { $list.EndUpdate() }
+    Update-CpuGroups
     Update-CpuMatchCount
 }
 
@@ -1434,11 +1502,25 @@ function Show-App {
     $cpuList = New-Object Windows.Forms.ListView
     $cpuList.View = 'Details'; $cpuList.FullRowSelect = $true; $cpuList.MultiSelect = $true
     $cpuList.HideSelection = $false; $cpuList.Dock = 'Fill'
-    $widths = 180, 54, 68, 64, 128, 70, 196, 130
+    $widths = 200, 54, 68, 64, 128, 70, 176, 130
     for ($i = 0; $i -lt $script:CpuColumns.Count; $i++) {
         $col = $cpuList.Columns.Add($script:CpuColumns[$i], $widths[$i])
         if ($i -in 1, 2, 3) { $col.TextAlign = 'Right' }
     }
+    # Groups like Task Manager's (apps with a window, background apps, parts of Windows), each
+    # sorted by the chosen column, and each app's icon.
+    $cpuList.ShowGroups = $true
+    $script:cpuGroups = @(for ($k = 0; $k -lt 3; $k++) {
+        $g = New-Object Windows.Forms.ListViewGroup($script:CpuGroupKeys[$k], $script:CpuGroupNames[$k])
+        [void]$cpuList.Groups.Add($g)
+        $g
+    })
+    $script:cpuIcons = New-Object Windows.Forms.ImageList
+    $script:cpuIcons.ColorDepth = 'Depth32Bit'
+    $script:cpuIcons.ImageSize = New-Object Drawing.Size(16, 16)
+    $cpuList.SmallImageList = $script:cpuIcons
+    # Windows Forms adds the groups to a new list only after HandleCreated: the next refresh sets them up.
+    $cpuList.Add_HandleCreated({ $script:cpuGroupsSet = $false })
     [ThrottleTray.Ui]::DoubleBuffer($cpuList)
     $script:cpuSorter = New-Object ThrottleTray.ListSorter
     $script:cpuSorter.Column = 1; $script:cpuSorter.Descending = $true   # busiest first
@@ -1490,7 +1572,7 @@ function Show-App {
     $note.ForeColor = [Drawing.Color]::DimGray
     $note.Text = "Select an app (Ctrl+click or Shift+click for several), choose a priority, CPU cores or efficiency mode, and click Set rule. " +
                  "Rules apply every time the app starts, and are undone when you remove them. 'Only while gaming' rules apply while your game runs. " +
-                 "Keep ThrottleTray Lite running for rules and auto-balance: minimizing sends it to the tray. Anti-cheat may block changes to some games. Click a column to sort."
+                 "Keep ThrottleTray Lite running for rules and auto-balance: minimizing sends it to the tray. Anti-cheat may block changes to some games. Click a column to sort, or a group to fold it."
     [void](Add-CpuControl $note 10 84 610 78)
     $btn = New-Object Windows.Forms.Button; $btn.Text = 'Import from Process Lasso'
     $script:btnImport = Add-CpuControl $btn 632 86 180 28
@@ -1566,7 +1648,12 @@ function Show-App {
         if ($e.Control -and $e.KeyCode -eq 'A') {
             $e.SuppressKeyPress = $true
             $s.BeginUpdate()
-            try { foreach ($i in $s.Items) { $i.Selected = $true } } finally { $s.EndUpdate() }
+            try {
+                # Everything showing: not the apps in a folded group of the Processor list.
+                $hidden = @{}
+                if ($s -eq $script:cpuList) { foreach ($g in $script:cpuGroups) { if ([ThrottleTray.Ui]::IsGroupCollapsed($s, $g)) { $hidden[$g.Name] = $true } } }
+                foreach ($i in $s.Items) { $i.Selected = -not ($i.Group -and $hidden[$i.Group.Name]) }
+            } finally { $s.EndUpdate() }
         } elseif ($e.KeyCode -eq 'Delete' -and $s.SelectedItems.Count -gt 0) {
             $e.SuppressKeyPress = $true
             Stop-SelectedApps
