@@ -1,0 +1,3 @@
+# Build output: the installer is published on the Releases page, not committed.
+/dist/
+/obj/
