@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-13
+
+### Fixed
+
+- Updating or uninstalling closes the running app properly again. 1.4.0 asked the app to close,
+  but the app first removed your gaming limits one at a time, which took longer than the 10 seconds
+  the installer waits, so the installer ended it. Now it closes within about a second, after
+  putting calmed apps and the power plan back. The installer takes care of the limits: an uninstall
+  removes them, and after an update the new version applies them again when it starts.
+
 ## [1.4.0] - 2026-12-13
 
 ### Added
@@ -108,7 +118,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `ThrottleTrayLite-Setup.exe` installer: Start menu entry, optional start with Windows, and
   uninstall from Settings > Apps.
 
-[Unreleased]: https://github.com/r4itoh/throttletray-lite/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/r4itoh/throttletray-lite/compare/v1.4.1...HEAD
+[1.4.1]: https://github.com/r4itoh/throttletray-lite/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/r4itoh/throttletray-lite/compare/v1.3.2...v1.4.0
 [1.3.2]: https://github.com/r4itoh/throttletray-lite/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/r4itoh/throttletray-lite/compare/v1.3.0...v1.3.1

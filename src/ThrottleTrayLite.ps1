@@ -1106,7 +1106,10 @@ function Show-CpuRules {
 # A second launch asks this copy to show its window; the installer asks it to close.
 function Invoke-Signals {
     if ($script:showSignal -and $script:showSignal.WaitOne(0)) { Show-MainWindow }
-    if ($script:exitSignal -and $script:exitSignal.WaitOne(0)) { $script:form.Close() }
+    if ($script:exitSignal -and $script:exitSignal.WaitOne(0)) {
+        $script:closingForSetup = $true   # see FormClosing
+        $script:form.Close()
+    }
 }
 
 function Show-App {
@@ -1783,10 +1786,14 @@ function Show-App {
         $script:cpuTimer.Stop()
         [ThrottleTray.NetMonitor]::Stop()
         if ($script:canEdit) {
-            # Quick ones first: the installer gives the app 10 seconds to close.
             try { Push-CpuRules $false; [ThrottleTray.Processor]::RestoreCalmed() } catch { }
             try { Update-GamePlan $false } catch { }
-            try { Sync-Policies $script:cfg $false -DryRun:$script:dryRun | Out-Null } catch { }
+            # Removing limits one at a time takes seconds. When the installer closes the app, it
+            # skips this: an uninstall removes every limit itself, and an update's new version
+            # syncs them when it starts. (The installer waits only 10 seconds.)
+            if (-not $script:closingForSetup) {
+                try { Sync-Policies $script:cfg $false -DryRun:$script:dryRun | Out-Null } catch { }
+            }
         }
     })
 
