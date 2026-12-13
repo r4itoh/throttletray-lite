@@ -7,6 +7,11 @@ sync), give it an upload limit, and choose whether the limit is always on or onl
 gaming. It shows every app's live download and upload speed, and how much of your connection is in
 use. It uses Windows' built-in traffic rules (QoS policies), so there's no driver to install.
 
+![ThrottleTray Lite while VALORANT is running: live download and upload speeds for each app, upload limits on Discord, Steam, Epic Games Launcher and OneDrive, and two apps selected to limit together](docs/screenshot.png)
+
+*VALORANT is running, so its "only while gaming" limits are on. The list is sorted by upload, and
+Chrome and Spotify are selected to get the same limit.*
+
 ## Download
 
 **[Download ThrottleTrayLite-Setup.exe](https://github.com/r4itoh/throttletray-lite/releases/latest/download/ThrottleTrayLite-Setup.exe)**
@@ -62,6 +67,10 @@ home routers ignore them.
 
 **Remove limit** clears the limit of the selected apps, and **Remove all limits** clears every
 limit.
+
+**End task** closes the selected apps right away, like Task Manager. You can also right-click an
+app or press Delete. It asks first, and it won't end apps Windows needs, such as `svchost.exe` or
+`lsass.exe`.
 
 ## What it can't do
 

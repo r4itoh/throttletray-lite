@@ -501,6 +501,62 @@ function Update-SelectionButtons {
     $n = $script:list.SelectedItems.Count
     $script:btnSet.Text = if ($n -gt 1) { "Set $n limits" } else { 'Set limit' }
     $script:btnRemove.Text = if ($n -gt 1) { "Remove $n limits" } else { 'Remove limit' }
+    $script:btnEnd.Text = if ($n -gt 1) { "End $n tasks" } else { 'End task' }
+}
+
+# Shows a message. (Its own function so the tests can read it instead of clicking OK.)
+function Show-Message([string]$Text, [string]$Icon = 'Information') {
+    [Windows.Forms.MessageBox]::Show($Text, 'ThrottleTray Lite', 'OK', $Icon) | Out-Null
+}
+
+# Apps End task won't touch. Windows needs these: ending one can crash or restart the PC.
+$script:SystemApps = @('system', 'registry', 'idle', 'secure system', 'memory compression', 'smss.exe', 'csrss.exe',
+    'wininit.exe', 'winlogon.exe', 'services.exe', 'lsass.exe', 'lsaiso.exe', 'svchost.exe', 'dwm.exe',
+    'fontdrvhost.exe', 'msmpeng.exe', 'spoolsv.exe', 'sihost.exe', 'ctfmon.exe')
+
+# End task: closes every running copy of the selected apps right away, like Task Manager.
+function Stop-SelectedApps {
+    $apps = @(Get-SelectedApps)
+    if ($apps.Count -eq 0) { Show-Message 'Select one or more apps in the list first.'; return }
+    $self = [Diagnostics.Process]::GetCurrentProcess()
+    $skipped = @(); $notRunning = @(); $targets = @(); $procs = @()
+    foreach ($app in $apps) {
+        $base = Get-ExeBaseName $app
+        if ($app.ToLowerInvariant() -in $script:SystemApps -or $base -ieq $self.ProcessName) { $skipped += $app; continue }
+        $p = @([Diagnostics.Process]::GetProcesses() | Where-Object { $_.ProcessName -ieq $base -and $_.Id -ne $self.Id })
+        if ($p.Count) { $targets += $app; $procs += $p } else { $notRunning += $app }
+    }
+
+    $notes = @()
+    if ($skipped) { $notes += "Skipped, because Windows needs it or it's ThrottleTray Lite itself: $($skipped -join ', ')." }
+    if ($notRunning) { $notes += "Not running: $($notRunning -join ', ')." }
+    if ($targets.Count -eq 0) { Show-Message ("Nothing to end.`n`n" + ($notes -join "`n")); return }
+
+    if ($targets.Count -eq 1) {
+        $closes = if ($procs.Count -eq 1) { 'it' } else { "all $($procs.Count) of its processes" }
+        $text = "End $($targets[0])?`n`nThis closes $closes right away. Anything unsaved in it is lost."
+    } else {
+        $text = "End these $($targets.Count) apps?`n`n$($targets -join "`n")`n`n" +
+                "This closes their $($procs.Count) processes right away. Anything unsaved in them is lost."
+    }
+    if ($notes) { $text += "`n`n" + ($notes -join "`n") }
+    if (-not (Show-Question $text)) { return }
+
+    $failed = @()
+    foreach ($p in $procs) {
+        try { $p.Kill() }
+        catch {
+            $err = $_.Exception
+            if ($err.InnerException) { $err = $err.InnerException }
+            if ($err -is [InvalidOperationException]) { continue }   # it had already closed
+            $failed += "$($p.ProcessName).exe: $($err.Message)"
+        }
+    }
+    Start-Sleep -Milliseconds 300   # let Windows close them before the list refreshes
+    Update-List; Update-Status
+    if ($failed) {
+        Show-Message ("Windows wouldn't let ThrottleTray Lite end:`n`n" + (($failed | Select-Object -Unique) -join "`n")) 'Warning'
+    }
 }
 
 # Fills the priority game dropdown with the apps in the list, A to Z.
@@ -725,6 +781,16 @@ function Show-App {
     $script:btnRemove = Add-Control $btnRemove 536 9 116 28
     $btnRefresh = New-Object Windows.Forms.Button; $btnRefresh.Text = 'Refresh'
     [void](Add-Control $btnRefresh 658 9 104 28)
+    # Set a little apart from the limit buttons: it closes apps rather than limiting them.
+    $btnEnd = New-Object Windows.Forms.Button; $btnEnd.Text = 'End task'
+    $script:btnEnd = Add-Control $btnEnd 778 9 110 28
+    $tips.SetToolTip($btnEnd, 'Closes the selected apps right away, like Task Manager. You can also right-click an app or press Delete.')
+
+    # Right-click menu for the list.
+    $menuList = New-Object Windows.Forms.ContextMenuStrip
+    $script:miEnd = $menuList.Items.Add('End task', $null, { Stop-SelectedApps })
+    $menuList.Add_Opening({ param($s, $e) $e.Cancel = ($script:list.SelectedItems.Count -eq 0); $script:miEnd.Text = $script:btnEnd.Text })
+    $list.ContextMenuStrip = $menuList
 
     # Pick the game from the apps in the list, or type the .exe name of one that isn't running.
     $lbl = New-Object Windows.Forms.Label; $lbl.Text = 'Priority game:'; $lbl.TextAlign = 'MiddleLeft'
@@ -796,13 +862,17 @@ function Show-App {
         if ($e.Control -and $e.KeyCode -eq 'F') { $e.SuppressKeyPress = $true; $script:search.Focus() | Out-Null; $script:search.SelectAll() }
     })
 
-    # Ctrl+A selects every app shown, like in File Explorer.
+    # Ctrl+A selects every app shown, like in File Explorer. Delete ends the selected apps, like
+    # in Task Manager (it asks first).
     $list.Add_KeyDown({
         param($s, $e)
         if ($e.Control -and $e.KeyCode -eq 'A') {
             $e.SuppressKeyPress = $true
             $s.BeginUpdate()
             try { foreach ($i in $s.Items) { $i.Selected = $true } } finally { $s.EndUpdate() }
+        } elseif ($e.KeyCode -eq 'Delete' -and $s.SelectedItems.Count -gt 0) {
+            $e.SuppressKeyPress = $true
+            Stop-SelectedApps
         }
     })
 
@@ -901,6 +971,7 @@ function Show-App {
     })
 
     $btnRefresh.Add_Click({ Update-List; Update-Status })
+    $btnEnd.Add_Click({ Stop-SelectedApps })
 
     # Priority game: a pick from the dropdown applies at once; a typed name applies on Enter or
     # when you click away.

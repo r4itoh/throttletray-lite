@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-13
+
+### Added
+
+- **End task**: closes the selected apps right away, like Task Manager. Use the button, right-click
+  an app, or press Delete. It asks first, works on several apps at once, and skips apps Windows
+  needs (such as `svchost.exe` and `lsass.exe`) and ThrottleTray Lite itself.
+
 ## [1.3.0] - 2026-12-13
 
 ### Added
@@ -61,7 +69,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `ThrottleTrayLite-Setup.exe` installer: Start menu entry, optional start with Windows, and
   uninstall from Settings > Apps.
 
-[Unreleased]: https://github.com/r4itoh/throttletray-lite/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/r4itoh/throttletray-lite/compare/v1.3.1...HEAD
+[1.3.1]: https://github.com/r4itoh/throttletray-lite/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/r4itoh/throttletray-lite/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/r4itoh/throttletray-lite/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/r4itoh/throttletray-lite/compare/v1.0.0...v1.1.0
