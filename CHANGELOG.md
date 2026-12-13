@@ -6,6 +6,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-13
+
+### Added
+
+- **Download** and **Upload** columns: each app's live speed, averaged over the last 10 seconds.
+- **Your connection** section above the list:
+  - Download and upload bars showing how much of your connection all apps are using. They turn
+    yellow past 70% and red past 90%.
+  - **Your pool**: your normal download and upload speed. Set it with **Test my speed**, which uses
+    Cloudflare's speed test for about 20 seconds, or type it in.
+  - **Upload budget**: how much of your upload the limited apps can take at most.
+  - Data used since the app started.
+- Click a column header to sort by it (biggest first for numbers). Double-click an app to jump to
+  its limit.
+- The tray icon's tooltip shows your current download and upload speed.
+
+### Changed
+
+- The window is a little larger to fit the new section and columns.
+- The list updates in place, so the selected app no longer jumps when it refreshes.
+
 ## [1.0.0] - 2026-12-13
 
 ### Added
@@ -20,5 +41,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `ThrottleTrayLite-Setup.exe` installer: Start menu entry, optional start with Windows, and
   uninstall from Settings > Apps.
 
-[Unreleased]: https://github.com/r4itoh/throttletray-lite/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/r4itoh/throttletray-lite/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/r4itoh/throttletray-lite/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/r4itoh/throttletray-lite/releases/tag/v1.0.0

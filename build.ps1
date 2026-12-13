@@ -54,7 +54,7 @@ Set-Content -LiteralPath $manifest -Encoding UTF8 -Value @"
 </assembly>
 "@
 
-function Invoke-Compile([string]$Code, [string]$OutExe, [string[]]$Resources) {
+function Invoke-Compile([string[]]$Code, [string]$OutExe, [string[]]$Resources) {
     $cp = New-Object System.CodeDom.Compiler.CompilerParameters
     $cp.GenerateExecutable = $true
     $cp.GenerateInMemory = $false
@@ -183,7 +183,7 @@ static class Setup
 {
     public const string AppName = "ThrottleTray Lite";
     public const string Version = "@@VERSION@@";
-    static readonly string[] Payload = { "ThrottleTrayLite.exe", "ThrottleTrayLite.ps1", "ThrottleTrayLite.ico", "Install.ps1" };
+    static readonly string[] Payload = { "ThrottleTrayLite.exe", "ThrottleTrayLite.ps1", "ThrottleTrayLite.ico", "NetMonitor.cs", "Install.ps1" };
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool MoveFileEx(string existingFileName, string newFileName, int flags);
@@ -461,6 +461,8 @@ class SetupForm : Form
 
 function Set-Version([string]$Code) { $Code.Replace('@@FILEVERSION@@', $fileVersion).Replace('@@VERSION@@', $version) }
 
-Invoke-Compile (Set-Version $appCode) $appExe @()
-$payload = @($appExe) + @('ThrottleTrayLite.ps1', 'ThrottleTrayLite.ico', 'Install.ps1' | ForEach-Object { Join-Path $src $_ })
+# The app exe also gets the live-speed helpers (src\NetMonitor.cs) built in.
+$helpers = Get-Content -LiteralPath (Join-Path $src 'NetMonitor.cs') -Raw
+Invoke-Compile @((Set-Version $appCode), $helpers) $appExe @()
+$payload = @($appExe) + @('ThrottleTrayLite.ps1', 'ThrottleTrayLite.ico', 'NetMonitor.cs', 'Install.ps1' | ForEach-Object { Join-Path $src $_ })
 Invoke-Compile (Set-Version $setupCode) $setupExe $payload

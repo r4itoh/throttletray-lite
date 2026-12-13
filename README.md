@@ -4,12 +4,13 @@ Keep your game's connection smooth by capping how fast the other apps on your PC
 
 ThrottleTray Lite sits in the system tray. Pick an app (Discord, a browser, a game launcher, cloud
 sync), give it an upload limit, and choose whether the limit is always on or only on while you're
-gaming. It uses Windows' built-in traffic rules (QoS policies), so there's no driver to install.
+gaming. It shows every app's live download and upload speed, and how much of your connection is in
+use. It uses Windows' built-in traffic rules (QoS policies), so there's no driver to install.
 
 ## Download
 
 **[Download ThrottleTrayLite-Setup.exe](https://github.com/r4itoh/throttletray-lite/releases/latest/download/ThrottleTrayLite-Setup.exe)**
-(Windows 10 or 11, about 85 KB). All versions are on the [Releases](https://github.com/r4itoh/throttletray-lite/releases) page.
+(Windows 10 or 11, about 140 KB). All versions are on the [Releases](https://github.com/r4itoh/throttletray-lite/releases) page.
 
 1. Run the file and click **Yes** when Windows asks for administrator rights.
 2. Click **Install**.
@@ -19,9 +20,28 @@ The installer isn't code-signed, so Windows may show **"Windows protected your P
 
 ## Using it
 
-The window lists every app that has a network connection open right now.
+### Your connection
 
-1. Select an app.
+The section at the top shows how much of your connection all apps are using right now. The
+**Download** and **Upload** bars turn yellow past 70% and red past 90%.
+
+- **Your pool** is the speed your connection normally gets: your budget. Click **Test my speed**
+  to measure it, or type the numbers from any speed test. The test uses Cloudflare's speed test
+  (speed.cloudflare.com) and takes about 20 seconds, so don't run it mid-match.
+- **Upload budget** shows the most the apps you've limited can upload in total, compared with your
+  upload pool. Whatever is left over is free for your game.
+
+Speeds are averages over the last 10 seconds. They need administrator rights, like the limits do.
+
+### The app list
+
+The list shows every app that has a network connection open right now, with its **Download** and
+**Upload** speed. Click a column header to sort by it; for example, click **Upload** to find what's
+using your upload.
+
+To limit an app:
+
+1. Select an app. You can double-click it to jump straight to the limit box.
 2. Set **Upload limit (Mbps)**.
 3. Choose **Apply**:
    - **Always**: the limit stays on, even after you restart.
@@ -39,9 +59,10 @@ home routers ignore them.
 
 ## What it can't do
 
-- **Downloads.** Windows' QoS rules can only slow down outgoing traffic. Limiting downloads needs a
-  network driver, which ThrottleTray Lite avoids on purpose: anti-cheat software such as Riot
-  Vanguard may flag those.
+- **Limit downloads.** It shows each app's download speed, but Windows' QoS rules can only slow down
+  outgoing traffic. Limiting downloads needs a network driver, which ThrottleTray Lite avoids on
+  purpose: anti-cheat software such as Riot Vanguard may flag those. Many download-heavy apps,
+  like Steam, Epic Games Launcher and Battle.net, have their own download limit setting.
 - **Separate copies of one app.** Limits match a program's file name (for example `Discord.exe`), so
   they apply to every copy of it.
 - **Changes without admin rights.** Without administrator rights it opens view-only.
@@ -59,7 +80,11 @@ settings and every limit it set.
   - **Only while gaming** limits are named `ThrottleTrayGame_*` and kept in the active store. The
     app adds them when the game starts and removes them when it closes. A restart also clears them.
   - The priority tag is `ThrottleTrayPriority_*`, which sets DSCP 46 on the game's traffic.
-- Settings are saved in `%ProgramData%\ThrottleTray Lite\settings.json`.
+- Live speeds come from Windows' own network events (the `Microsoft-Windows-Kernel-Network`
+  provider, the same source Resource Monitor uses), read through an event session named
+  `ThrottleTrayLite-NetMonitor`. This only watches traffic; it doesn't change it. Traffic inside
+  your PC (to 127.0.0.1) isn't counted. The code is in [src/NetMonitor.cs](src/NetMonitor.cs).
+- Settings, including your pool, are saved in `%ProgramData%\ThrottleTray Lite\settings.json`.
 - The app installs to `C:\Program Files\ThrottleTray Lite`. "Start with Windows" is a scheduled
   task that runs it in the tray at sign-in with admin rights, so you don't get a prompt every time.
 - The app itself is a PowerShell and Windows Forms script ([src/ThrottleTrayLite.ps1](src/ThrottleTrayLite.ps1))

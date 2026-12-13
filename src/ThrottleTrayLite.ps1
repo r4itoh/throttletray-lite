@@ -1,8 +1,10 @@
 <#
   ThrottleTray Lite
   Per-app upload limits for Windows, built on Windows' own QoS policies. No drivers.
+  Shows each app's live download and upload speed, and how much of your connection is in use.
   Normally started by ThrottleTrayLite.exe (from the Start menu, or in the tray at sign-in).
   Settings live in %ProgramData%\ThrottleTray Lite\settings.json.
+  Live speeds, the speed test and list sorting come from NetMonitor.cs (built into the exe).
 
   Switches:
     -Minimized  start in the tray
@@ -26,6 +28,37 @@ $script:AlwaysPrefix   = 'ThrottleTray_'           # limits that stay on (surviv
 $script:GamingPrefix   = 'ThrottleTrayGame_'       # limits that are on only while the game runs (cleared on reboot)
 $script:PriorityPrefix = 'ThrottleTrayPriority_'   # high-priority tag for the game
 $script:PersistentStore = 'GPO:localhost'
+$script:AvgSeconds     = 10                         # speeds are averaged over this many seconds
+$script:Columns        = 'App', 'Download', 'Upload', 'TCP connections', 'UDP sockets', 'Upload limit', 'When'
+$script:rows           = @{}                        # lower-case exe name -> its row in the list
+$script:pidNames       = @{}                        # process ID -> exe name
+$script:monitorOn      = $false
+
+# ---------------------------------------------------------------- helpers
+
+# Live speeds, the speed test and list sorting (NetMonitor.cs). ThrottleTrayLite.exe has them
+# built in; when this script runs on its own, they're compiled from the .cs file next to it.
+function Initialize-Helpers {
+    if ('ThrottleTray.NetMonitor' -as [type]) { return }
+    $cs = Join-Path $script:AppDir 'NetMonitor.cs'
+    if (-not (Test-Path -LiteralPath $cs)) { throw "NetMonitor.cs is missing from $($script:AppDir)." }
+    Add-Type -Path $cs -ReferencedAssemblies System.Windows.Forms, System.Drawing
+}
+
+function Format-Rate([double]$Mbps, [switch]$ShowZero) {
+    if ($Mbps -le 0) { if ($ShowZero) { return '0 Mbps' } else { return '' } }
+    if ($Mbps -ge 10) { return ('{0:0} Mbps' -f $Mbps) }
+    if ($Mbps -ge 1) { return ('{0:0.0} Mbps' -f $Mbps) }
+    $kbps = $Mbps * 1000
+    if ($kbps -ge 1) { return ('{0:0} kbps' -f $kbps) }
+    '<1 kbps'
+}
+
+function Format-Size([double]$Bytes) {
+    if ($Bytes -ge 1GB) { return ('{0:0.0} GB' -f ($Bytes / 1GB)) }
+    if ($Bytes -ge 1MB) { return ('{0:0} MB' -f ($Bytes / 1MB)) }
+    '{0:0} KB' -f ($Bytes / 1KB)
+}
 
 # ---------------------------------------------------------------- data
 
@@ -41,12 +74,17 @@ function New-Rule([string]$App, [double]$LimitMbps, [string]$Mode) {
 }
 
 function Read-Config {
-    $cfg = [pscustomobject]@{ PriorityApp = 'VALORANT-Win64-Shipping.exe'; TagPriority = $true; Rules = @() }
+    # PoolDownMbps / PoolUpMbps: the user's normal connection speed (their "pool"), 0 = unknown.
+    $cfg = [pscustomobject]@{ PriorityApp = 'VALORANT-Win64-Shipping.exe'; TagPriority = $true; Rules = @()
+                              PoolDownMbps = 0.0; PoolUpMbps = 0.0; PoolTestedAt = '' }
     if (Test-Path -LiteralPath $script:ConfigPath) {
         try {
             $j = Get-Content -LiteralPath $script:ConfigPath -Raw | ConvertFrom-Json
             if ($j.PriorityApp) { $cfg.PriorityApp = [string]$j.PriorityApp }
             if ($null -ne $j.TagPriority) { $cfg.TagPriority = [bool]$j.TagPriority }
+            if ([double]$j.PoolDownMbps -gt 0) { $cfg.PoolDownMbps = [double]$j.PoolDownMbps }
+            if ([double]$j.PoolUpMbps -gt 0) { $cfg.PoolUpMbps = [double]$j.PoolUpMbps }
+            if ($j.PoolTestedAt) { $cfg.PoolTestedAt = [string]$j.PoolTestedAt }
             $cfg.Rules = @(foreach ($r in @($j.Rules)) {
                 if ($r -and $r.App -and [double]$r.LimitMbps -gt 0) {
                     $mode = if ($r.Mode -eq 'Gaming') { 'Gaming' } else { 'Always' }
@@ -61,7 +99,8 @@ function Read-Config {
 function Save-Config($Cfg) {
     $dir = Split-Path -Parent $script:ConfigPath
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-    $out = [ordered]@{ PriorityApp = $Cfg.PriorityApp; TagPriority = [bool]$Cfg.TagPriority; Rules = @($Cfg.Rules) }
+    $out = [ordered]@{ PriorityApp = $Cfg.PriorityApp; TagPriority = [bool]$Cfg.TagPriority; Rules = @($Cfg.Rules)
+                       PoolDownMbps = [double]$Cfg.PoolDownMbps; PoolUpMbps = [double]$Cfg.PoolUpMbps; PoolTestedAt = [string]$Cfg.PoolTestedAt }
     ConvertTo-Json -InputObject $out -Depth 4 | Set-Content -LiteralPath $script:ConfigPath -Encoding UTF8
 }
 
@@ -96,6 +135,29 @@ function Get-NetworkApps {
         $apps[$key].UDP += $counts[$k][1]
     }
     @($apps.Values | Sort-Object App)
+}
+
+function Get-PidName([int]$Id) {
+    if ($Id -le 4) { return $null }   # Idle and System
+    if ($script:pidNames.ContainsKey($Id)) { return $script:pidNames[$Id] }
+    $name = try { [Diagnostics.Process]::GetProcessById($Id).ProcessName + '.exe' } catch { $null }
+    $script:pidNames[$Id] = $name
+    $name
+}
+
+# Average speed per app over the last AvgSeconds: lower-case exe name -> @(download Mbps, upload Mbps, exe name).
+function Get-AppRates {
+    $rates = @{}
+    if (-not $script:monitorOn) { return $rates }
+    foreach ($kv in ([ThrottleTray.NetMonitor]::Rates($script:AvgSeconds)).GetEnumerator()) {
+        $name = Get-PidName ([int]$kv.Key)
+        if (-not $name) { continue }
+        $key = $name.ToLowerInvariant()
+        if (-not $rates.ContainsKey($key)) { $rates[$key] = @(0.0, 0.0, $name) }
+        $rates[$key][0] += $kv.Value[0] * 8 / 1e6
+        $rates[$key][1] += $kv.Value[1] * 8 / 1e6
+    }
+    $rates
 }
 
 # QoS policies this app created.
@@ -200,49 +262,189 @@ function Update-Status {
         $script:status.Text = "$g is not running: gaming limits off, $always always-on limit(s)"
         $script:status.ForeColor = [Drawing.Color]::DimGray
     }
-    if ($script:tray) {
-        $script:tray.Text = if (-not $script:canEdit) { 'ThrottleTray Lite (view only)' }
-                            elseif ($script:gameOn) { 'ThrottleTray Lite: gaming limits ON' }
-                            else { 'ThrottleTray Lite: gaming limits off' }
+    Update-TrayText
+}
+
+# Tray tooltip: limits status, plus live speeds when they're available (Windows allows 63 characters).
+function Update-TrayText {
+    if (-not $script:tray) { return }
+    $t = if (-not $script:canEdit) { 'ThrottleTray Lite (view only)' }
+         elseif ($script:gameOn) { 'ThrottleTray Lite: gaming limits ON' }
+         else { 'ThrottleTray Lite: gaming limits off' }
+    if ($script:monitorOn) {
+        $r = [ThrottleTray.NetMonitor]::TotalRate($script:AvgSeconds)
+        $t += "`nDown $(Format-Rate ($r[0] * 8 / 1e6) -ShowZero), up $(Format-Rate ($r[1] * 8 / 1e6) -ShowZero)"
+    }
+    if ($t.Length -gt 63) { $t = $t.Substring(0, 63) }
+    $script:tray.Text = $t
+}
+
+# ---- the app list. Rows are updated in place, so the selection and scroll position stay put.
+
+function New-Row([string]$App) {
+    $item = New-Object Windows.Forms.ListViewItem($App)
+    for ($i = 1; $i -lt $script:Columns.Count; $i++) { [void]$item.SubItems.Add('') }
+    $item
+}
+
+# Sets a cell's text, and the number it sorts by (kept in the cell's Tag).
+function Set-Cell($Item, [int]$Column, [string]$Text, $Value) {
+    $cell = $Item.SubItems[$Column]
+    if ($cell.Text -ne $Text) { $cell.Text = $Text }
+    $cell.Tag = $Value
+}
+
+function Update-Row($Item, [string]$App, $Tcp, $Udp) {
+    if ($null -eq $Tcp) { Set-Cell $Item 3 '-' $null } else { Set-Cell $Item 3 ([string]$Tcp) ([double]$Tcp) }
+    if ($null -eq $Udp) { Set-Cell $Item 4 '-' $null } else { Set-Cell $Item 4 ([string]$Udp) ([double]$Udp) }
+    $rule = Find-Rule $App
+    if ($App -ieq $script:cfg.PriorityApp) {
+        Set-Cell $Item 5 'Priority game' $null
+        Set-Cell $Item 6 $(if ($script:cfg.TagPriority) { 'Tagged high priority' } else { '' }) $null
+        $color = [Drawing.Color]::ForestGreen
+    } elseif ($rule) {
+        Set-Cell $Item 5 ('{0:0.#} Mbps' -f $rule.LimitMbps) ([double]$rule.LimitMbps)
+        $when = if ($rule.Mode -eq 'Always') { 'Always' } elseif ($script:gameOn) { 'While gaming (on now)' } else { 'While gaming' }
+        Set-Cell $Item 6 $when $null
+        $color = [Drawing.Color]::DarkOrange
+    } else {
+        Set-Cell $Item 5 '' $null
+        Set-Cell $Item 6 '' $null
+        $color = [Drawing.SystemColors]::WindowText
+    }
+    if ($Item.ForeColor -ne $color) { $Item.ForeColor = $color }
+}
+
+function Add-Row([string]$App) {
+    $item = New-Row $App
+    $script:rows[$App.ToLowerInvariant()] = $item
+    [void]$script:list.Items.Add($item)
+    $item
+}
+
+# Full refresh: which apps are listed, their connections and limits. Runs every 15 seconds.
+function Update-List {
+    $script:pidNames = @{}   # process IDs get reused, so look names up afresh
+    $want = @{}
+    foreach ($a in @(Get-NetworkApps)) { $want[$a.App.ToLowerInvariant()] = $a }
+    $extra = @(@($script:cfg.Rules) | ForEach-Object { $_.App }) + @($script:cfg.PriorityApp)
+    foreach ($r in @((Get-AppRates).Values)) { $extra += $r[2] }
+    foreach ($app in $extra) {
+        if ($app -and -not $want.ContainsKey($app.ToLowerInvariant())) {
+            $want[$app.ToLowerInvariant()] = [pscustomobject]@{ App = $app; TCP = $null; UDP = $null }
+        }
+    }
+
+    $list = $script:list
+    $list.BeginUpdate()
+    try {
+        foreach ($key in @($script:rows.Keys)) {
+            if (-not $want.ContainsKey($key)) { $list.Items.Remove($script:rows[$key]); $script:rows.Remove($key) }
+        }
+        foreach ($key in $want.Keys) {
+            $row = $want[$key]
+            $item = if ($script:rows.ContainsKey($key)) { $script:rows[$key] } else { Add-Row $row.App }
+            Update-Row $item $row.App $row.TCP $row.UDP
+        }
+    } finally { $list.EndUpdate() }
+    Update-Speeds
+}
+
+# Live speeds in the list and the connection section. Runs every 2 seconds.
+function Update-Speeds {
+    $rates = Get-AppRates
+    $list = $script:list
+    $list.BeginUpdate()
+    try {
+        foreach ($key in $rates.Keys) {
+            if (-not $script:rows.ContainsKey($key)) { Update-Row (Add-Row $rates[$key][2]) $rates[$key][2] $null $null }
+        }
+        foreach ($key in $script:rows.Keys) {
+            $item = $script:rows[$key]
+            $r = $rates[$key]
+            $down = if ($r) { [double]$r[0] } else { 0.0 }
+            $up = if ($r) { [double]$r[1] } else { 0.0 }
+            if ($script:monitorOn) {
+                Set-Cell $item 1 (Format-Rate $down) $down
+                Set-Cell $item 2 (Format-Rate $up) $up
+            } else {
+                Set-Cell $item 1 '' $null
+                Set-Cell $item 2 '' $null
+            }
+        }
+        $list.Sort()
+    } finally { $list.EndUpdate() }
+    Update-Pool
+    Update-TrayText
+}
+
+function Update-SortArrows {
+    for ($i = 0; $i -lt $script:Columns.Count; $i++) {
+        $text = $script:Columns[$i]
+        if ($i -eq $script:sorter.Column) { $text += ' ' + $(if ($script:sorter.Descending) { [char]0x25BC } else { [char]0x25B2 }) }
+        $script:list.Columns[$i].Text = $text
     }
 }
 
-function Update-List {
-    $list = $script:list
-    $selected = if ($list.SelectedItems.Count) { $list.SelectedItems[0].Text } else { $null }
+# ---- the "Your connection" section
 
-    $rows = @{}
-    foreach ($a in @(Get-NetworkApps)) { $rows[$a.App.ToLowerInvariant()] = $a }
-    foreach ($r in @($script:cfg.Rules)) {
-        if (-not $rows.ContainsKey($r.App.ToLowerInvariant())) { $rows[$r.App.ToLowerInvariant()] = [pscustomobject]@{ App = $r.App; TCP = '-'; UDP = '-' } }
+# One usage bar: green, then yellow past 70% of the pool and red past 90%.
+function Set-Bar($Bar, $Label, [double]$Mbps, [double]$Pool) {
+    $state = 1
+    if ($Pool -gt 0) {
+        $pct = $Mbps / $Pool * 100
+        $Bar.Value = [int][math]::Min(1000, [math]::Round($pct * 10))
+        $state = if ($pct -ge 90) { 2 } elseif ($pct -ge 70) { 3 } else { 1 }
+        $share = if ($pct -gt 0 -and $pct -lt 1) { '<1%' } else { '{0:0}%' -f $pct }
+        $Label.Text = "$(Format-Rate $Mbps -ShowZero) of your $(Format-Rate $Pool) ($share)"
+    } else {
+        $Bar.Value = 0
+        $Label.Text = "$(Format-Rate $Mbps -ShowZero)   (test your speed to see how much of your pool this is)"
     }
-    $p = $script:cfg.PriorityApp
-    if ($p -and -not $rows.ContainsKey($p.ToLowerInvariant())) { $rows[$p.ToLowerInvariant()] = [pscustomobject]@{ App = $p; TCP = '-'; UDP = '-' } }
+    # Colour it only once the bar is on screen, and only when the colour changes.
+    if ($Bar.IsHandleCreated -and $Bar.Tag -ne $state) {
+        [ThrottleTray.Ui]::SetBarState($Bar, $state)
+        $Bar.Tag = $state
+    }
+}
 
-    $list.BeginUpdate()
-    $list.Items.Clear()
-    foreach ($row in @($rows.Values | Sort-Object App)) {
-        $item = New-Object Windows.Forms.ListViewItem([string]$row.App)
-        [void]$item.SubItems.Add([string]$row.TCP)
-        [void]$item.SubItems.Add([string]$row.UDP)
-        $rule = Find-Rule $row.App
-        if ($row.App -ieq $p) {
-            [void]$item.SubItems.Add('Priority game')
-            [void]$item.SubItems.Add($(if ($script:cfg.TagPriority) { 'Tagged high priority' } else { '' }))
-            $item.ForeColor = [Drawing.Color]::ForestGreen
-        } elseif ($rule) {
-            [void]$item.SubItems.Add(('{0:0.#} Mbps' -f $rule.LimitMbps))
-            $when = if ($rule.Mode -eq 'Always') { 'Always' } elseif ($script:gameOn) { 'While gaming (on now)' } else { 'While gaming' }
-            [void]$item.SubItems.Add($when)
-            $item.ForeColor = [Drawing.Color]::DarkOrange
+function Update-Pool {
+    if ($script:monitorOn) {
+        $t = [ThrottleTray.NetMonitor]::TotalRate($script:AvgSeconds)
+        Set-Bar $script:barDown $script:lblDown ($t[0] * 8 / 1e6) ([double]$script:cfg.PoolDownMbps)
+        Set-Bar $script:barUp $script:lblUp ($t[1] * 8 / 1e6) ([double]$script:cfg.PoolUpMbps)
+        $b = [ThrottleTray.NetMonitor]::TotalBytes()
+        $script:lblUsed.Text = "Speeds are $($script:AvgSeconds)-second averages. Used since ThrottleTray Lite started: $(Format-Size $b[0]) down, $(Format-Size $b[1]) up."
+    } else {
+        $script:barDown.Value = 0
+        $script:barUp.Value = 0
+        $script:lblDown.Text = if ($script:canEdit -and $script:monitorError) { "Live speeds are unavailable: $($script:monitorError)" } else { 'Live speeds need administrator rights.' }
+        $script:lblUp.Text = ''
+        $script:lblUsed.Text = ''
+    }
+
+    # Upload budget: how much of the upload pool the limited apps can take right now.
+    $on = @($script:cfg.Rules | Where-Object { $_.Mode -eq 'Always' -or $script:gameOn })
+    $pool = [double]$script:cfg.PoolUpMbps
+    if ($on.Count -eq 0) {
+        $script:lblBudget.Text = 'Upload budget: no limits are on right now, so any app can use all of your upload.'
+    } else {
+        $sum = [double](($on | Measure-Object -Property LimitMbps -Sum).Sum)
+        $apps = if ($on.Count -eq 1) { '1 limited app' } else { "$($on.Count) limited apps" }
+        $script:lblBudget.Text = if ($pool -gt 0) {
+            "Upload budget: the $apps can use at most $(Format-Rate $sum) ({0:0}%) of your $(Format-Rate $pool) upload." -f [math]::Min(999, $sum / $pool * 100)
         } else {
-            [void]$item.SubItems.Add('')
-            [void]$item.SubItems.Add('')
+            "Upload budget: the $apps can use at most $(Format-Rate $sum) in total."
         }
-        [void]$list.Items.Add($item)
-        if ($selected -and $row.App -ieq $selected) { $item.Selected = $true; $item.EnsureVisible() }
     }
-    $list.EndUpdate()
+}
+
+function Update-Tested {
+    $when = $null
+    if ($script:cfg.PoolTestedAt) {
+        try { $when = [datetime]::Parse($script:cfg.PoolTestedAt, $null, [Globalization.DateTimeStyles]::RoundtripKind).ToLocalTime() } catch { }
+    }
+    $script:lblTested.Text = if ($when) { 'Tested ' + $when.ToString('g') } elseif ($script:cfg.PoolDownMbps -gt 0) { 'Set by hand' } else { 'Not tested yet' }
 }
 
 function Show-App {
@@ -264,14 +466,23 @@ function Show-App {
     $script:cfg = Read-Config
     $script:gameOn = Test-GameRunning $script:cfg
 
+    # Live speeds need administrator rights (they read Windows' network events).
+    $script:monitorError = $null
+    if (Test-Admin) {
+        $script:monitorOn = [ThrottleTray.NetMonitor]::Start()
+        if (-not $script:monitorOn) { $script:monitorError = [ThrottleTray.NetMonitor]::LastError }
+    }
+
     $form = New-Object Windows.Forms.Form
     $form.Text = 'ThrottleTray Lite'
-    $form.ClientSize = New-Object Drawing.Size(780, 540)
-    $form.MinimumSize = New-Object Drawing.Size(800, 420)
+    $form.ClientSize = New-Object Drawing.Size(920, 676)
+    $form.MinimumSize = New-Object Drawing.Size(940, 560)
     $form.StartPosition = 'CenterScreen'
     $form.Font = New-Object Drawing.Font('Segoe UI', 9)
     if (Test-Path -LiteralPath $script:IconPath) { $form.Icon = New-Object Drawing.Icon($script:IconPath) }
     $script:form = $form
+    $tips = New-Object Windows.Forms.ToolTip
+    $tips.AutoPopDelay = 15000
 
     $status = New-Object Windows.Forms.Label
     $status.Dock = 'Top'; $status.Height = 36; $status.TextAlign = 'MiddleLeft'
@@ -279,15 +490,90 @@ function Show-App {
     $status.Font = New-Object Drawing.Font('Segoe UI Semibold', 10)
     $script:status = $status
 
+    # --- "Your connection": live totals against your pool (your normal speed), and the upload budget.
+    # Sized to the window before anything goes in it, so the anchored controls start in place.
+    $poolPanel = New-Object Windows.Forms.Panel
+    $poolPanel.Size = New-Object Drawing.Size($form.ClientSize.Width, 140)
+    $poolPanel.Padding = New-Object Windows.Forms.Padding(8, 0, 8, 6)
+    $poolPanel.Dock = 'Top'
+    $group = New-Object Windows.Forms.GroupBox
+    $group.Text = 'Your connection'
+    $group.Size = New-Object Drawing.Size(($form.ClientSize.Width - 16), 134)
+    $group.Dock = 'Fill'
+    $poolPanel.Controls.Add($group)
+    $poolPanel.PerformLayout()
+    $right = $group.Width - 300   # left edge of the pool controls, which stay on the right
+
+    function Add-ToGroup($Ctl, $X, $Y, $W, $H, [string]$Anchor = 'Top, Left') {
+        $Ctl.Location = New-Object Drawing.Point($X, $Y)
+        $Ctl.Size = New-Object Drawing.Size($W, $H)
+        $Ctl.Anchor = $Anchor
+        $group.Controls.Add($Ctl)
+        $Ctl
+    }
+    function New-Label([string]$Text, [string]$Align = 'MiddleLeft') {
+        $l = New-Object Windows.Forms.Label; $l.Text = $Text; $l.TextAlign = $Align; $l.AutoEllipsis = $true; $l
+    }
+
+    # Usage bars. Windows forgets a bar's colour if it rebuilds the bar, so it's re-applied then.
+    $reapplyColour = { param($s, $e) if ($s.Tag) { [ThrottleTray.Ui]::SetBarState($s, [int]$s.Tag) } }
+    [void](Add-ToGroup (New-Label 'Download') 12 24 72 22)
+    $bar = New-Object Windows.Forms.ProgressBar; $bar.Maximum = 1000; $bar.Style = 'Continuous'
+    $bar.Add_HandleCreated($reapplyColour)
+    $script:barDown = Add-ToGroup $bar 86 27 250 16
+    $script:lblDown = Add-ToGroup (New-Label '') 346 24 ($right - 356) 22 'Top, Left, Right'
+
+    [void](Add-ToGroup (New-Label 'Upload') 12 50 72 22)
+    $bar = New-Object Windows.Forms.ProgressBar; $bar.Maximum = 1000; $bar.Style = 'Continuous'
+    $bar.Add_HandleCreated($reapplyColour)
+    $script:barUp = Add-ToGroup $bar 86 53 250 16
+    $script:lblUp = Add-ToGroup (New-Label '') 346 50 ($right - 356) 22 'Top, Left, Right'
+
+    $script:lblBudget = Add-ToGroup (New-Label '') 12 78 ($right - 22) 22 'Top, Left, Right'
+    $lbl = New-Label ''; $lbl.ForeColor = [Drawing.Color]::DimGray
+    $script:lblUsed = Add-ToGroup $lbl 12 102 ($right - 22) 22 'Top, Left, Right'
+
+    $lbl = New-Label 'Your pool (your normal speed)'; $lbl.Font = New-Object Drawing.Font('Segoe UI Semibold', 9)
+    [void](Add-ToGroup $lbl $right 20 290 22 'Top, Right')
+    [void](Add-ToGroup (New-Label 'Download') $right 47 70 22 'Top, Right')
+    $n = New-Object Windows.Forms.NumericUpDown; $n.Maximum = [decimal]10000; $n.Minimum = [decimal]0; $n.TextAlign = 'Right'
+    $script:numPoolDown = Add-ToGroup $n ($right + 72) 47 72 24 'Top, Right'
+    [void](Add-ToGroup (New-Label 'Mbps') ($right + 148) 47 40 22 'Top, Right')
+    [void](Add-ToGroup (New-Label 'Upload') $right 73 70 22 'Top, Right')
+    $n = New-Object Windows.Forms.NumericUpDown; $n.Maximum = [decimal]10000; $n.Minimum = [decimal]0; $n.TextAlign = 'Right'
+    $script:numPoolUp = Add-ToGroup $n ($right + 72) 73 72 24 'Top, Right'
+    [void](Add-ToGroup (New-Label 'Mbps') ($right + 148) 73 40 22 'Top, Right')
+    $btnTest = New-Object Windows.Forms.Button; $btnTest.Text = 'Test my speed'
+    $script:btnTest = Add-ToGroup $btnTest ($right + 192) 46 98 52 'Top, Right'
+    $lbl = New-Label ''; $lbl.ForeColor = [Drawing.Color]::DimGray
+    $script:lblTested = Add-ToGroup $lbl $right 100 290 22 'Top, Right'
+
+    $script:settingPool = $true
+    $script:numPoolDown.Value = [decimal][math]::Min(10000, [math]::Round([double]$script:cfg.PoolDownMbps))
+    $script:numPoolUp.Value = [decimal][math]::Min(10000, [math]::Round([double]$script:cfg.PoolUpMbps))
+    $script:settingPool = $false
+    Update-Tested
+
+    $poolTip = 'Your pool is the speed your connection normally gets. Test it, or type the numbers from any speed test.'
+    foreach ($c in @($script:numPoolDown, $script:numPoolUp)) { $tips.SetToolTip($c, $poolTip) }
+    $tips.SetToolTip($script:btnTest, 'Measures your download and upload speed with Cloudflare''s speed test (about 20 seconds).')
+    $tips.SetToolTip($script:barDown, 'How much of your download pool all apps are using right now.')
+    $tips.SetToolTip($script:barUp, 'How much of your upload pool all apps are using right now.')
+    $tips.SetToolTip($script:lblBudget, 'The most the apps you''ve limited can upload in total. Whatever is left over is free for your game.')
+
     $list = New-Object Windows.Forms.ListView
     $list.View = 'Details'; $list.FullRowSelect = $true; $list.MultiSelect = $false
     $list.HideSelection = $false; $list.Dock = 'Fill'
-    [void]$list.Columns.Add('App', 270)
-    [void]$list.Columns.Add('TCP connections', 110)
-    [void]$list.Columns.Add('UDP sockets', 95)
-    [void]$list.Columns.Add('Upload limit', 110)
-    [void]$list.Columns.Add('When', 170)
+    $widths = 240, 90, 90, 115, 95, 100, 160
+    for ($i = 0; $i -lt $script:Columns.Count; $i++) {
+        $col = $list.Columns.Add($script:Columns[$i], $widths[$i])
+        if ($i -in 1, 2) { $col.TextAlign = 'Right' }
+    }
+    [ThrottleTray.Ui]::DoubleBuffer($list)
+    $script:sorter = New-Object ThrottleTray.ListSorter
+    $list.ListViewItemSorter = $script:sorter
     $script:list = $list
+    Update-SortArrows
 
     $panel = New-Object Windows.Forms.Panel
     $panel.Dock = 'Bottom'; $panel.Height = 168
@@ -332,21 +618,82 @@ function Show-App {
     $note.ForeColor = [Drawing.Color]::DimGray
     $note.Text = "Select an app, pick a limit and click Set limit. Limits cap how fast an app can upload. " +
                  "'Only while gaming' limits turn on when your game starts and off when it closes, so keep the app running: minimizing sends it to the tray. " +
-                 "'Always' limits stay on even after you exit. There are no download limits: those need a packet driver, which Riot Vanguard may flag."
+                 "'Always' limits stay on even after you exit. Downloads are shown but can't be limited: that needs a packet driver, which Riot Vanguard may flag. " +
+                 "Click a column to sort."
     [void](Add-Control $note 10 84 610 78)
     $btnClear = New-Object Windows.Forms.Button; $btnClear.Text = 'Remove all limits'
     [void](Add-Control $btnClear 632 86 130 28)
 
+    # Docking order: the panel at the bottom, then the status line and the connection section at
+    # the top, and the list fills the rest.
     $form.Controls.Add($list)
+    $form.Controls.Add($poolPanel)
     $form.Controls.Add($status)
     $form.Controls.Add($panel)
     $list.BringToFront()
 
     if (-not $script:canEdit) {
-        foreach ($c in @($num, $cmb, $btnSet, $btnRemove, $btnClear, $txtGame, $chkTag)) { $c.Enabled = $false }
+        foreach ($c in @($num, $cmb, $btnSet, $btnRemove, $btnClear, $txtGame, $chkTag, $script:numPoolDown, $script:numPoolUp, $script:btnTest)) { $c.Enabled = $false }
     }
 
     # --- events
+    $list.Add_ColumnClick({
+        param($s, $e)
+        if ($script:sorter.Column -eq $e.Column) { $script:sorter.Descending = -not $script:sorter.Descending }
+        else { $script:sorter.Column = $e.Column; $script:sorter.Descending = ($e.Column -in 1, 2, 3, 4, 5) }   # numbers: biggest first
+        Update-SortArrows
+        $script:list.Sort()
+    })
+
+    # Double-click an app to jump straight to its limit.
+    $list.Add_DoubleClick({ $script:num.Focus(); $script:num.Select(0, $script:num.Text.Length) })
+
+    $savePool = {
+        if ($script:settingPool) { return }
+        $script:cfg.PoolDownMbps = [double]$script:numPoolDown.Value
+        $script:cfg.PoolUpMbps = [double]$script:numPoolUp.Value
+        $script:cfg.PoolTestedAt = ''
+        try { Save-Config $script:cfg } catch { }
+        Update-Tested; Update-Pool
+    }
+    $script:numPoolDown.Add_ValueChanged($savePool)
+    $script:numPoolUp.Add_ValueChanged($savePool)
+
+    $script:btnTest.Add_Click({
+        if (Test-GameRunning $script:cfg) {
+            $g = (Get-ExeBaseName $script:cfg.PriorityApp) -replace '-Win64-Shipping$', ''
+            $answer = [Windows.Forms.MessageBox]::Show("$g is running. The speed test uses your whole connection for about 20 seconds, which can cause lag. Run it anyway?", 'ThrottleTray Lite', 'YesNo', 'Warning')
+            if ($answer -ne 'Yes') { return }
+        }
+        [ThrottleTray.SpeedTest]::Start()
+        $script:btnTest.Enabled = $false
+        $script:lblTested.Text = [ThrottleTray.SpeedTest]::Status
+        $script:testTimer.Start()
+    })
+
+    # Checks on the speed test while it runs.
+    $testTimer = New-Object Windows.Forms.Timer
+    $testTimer.Interval = 500
+    $testTimer.Add_Tick({
+        if ([ThrottleTray.SpeedTest]::Running) { $script:lblTested.Text = [ThrottleTray.SpeedTest]::Status; return }
+        $script:testTimer.Stop()
+        $script:btnTest.Enabled = $true
+        if ([ThrottleTray.SpeedTest]::Error) {
+            Update-Tested
+            [Windows.Forms.MessageBox]::Show("The speed test didn't work:`n$([ThrottleTray.SpeedTest]::Error)", 'ThrottleTray Lite', 'OK', 'Warning') | Out-Null
+            return
+        }
+        $script:cfg.PoolDownMbps = [math]::Round([ThrottleTray.SpeedTest]::DownloadMbps, 1)
+        $script:cfg.PoolUpMbps = [math]::Round([ThrottleTray.SpeedTest]::UploadMbps, 1)
+        $script:cfg.PoolTestedAt = (Get-Date).ToUniversalTime().ToString('o')
+        try { Save-Config $script:cfg } catch { }
+        $script:settingPool = $true
+        $script:numPoolDown.Value = [decimal][math]::Min(10000, [math]::Round($script:cfg.PoolDownMbps))
+        $script:numPoolUp.Value = [decimal][math]::Min(10000, [math]::Round($script:cfg.PoolUpMbps))
+        $script:settingPool = $false
+        Update-Tested; Update-Pool
+    })
+    $script:testTimer = $testTimer
     $list.Add_SelectedIndexChanged({
         if ($script:list.SelectedItems.Count -eq 0) { return }
         $rule = Find-Rule $script:list.SelectedItems[0].Text
@@ -423,9 +770,17 @@ function Show-App {
     })
     $script:timer = $timer
 
+    # Every 2 s: live speeds. While the window is in the tray, only the tray tooltip is updated.
+    $speedTimer = New-Object Windows.Forms.Timer
+    $speedTimer.Interval = 2000
+    $speedTimer.Add_Tick({ if ($script:form.Visible) { Update-Speeds } else { Update-TrayText } })
+    $script:speedTimer = $speedTimer
+
     # Closing the window turns off the gaming-only limits; 'Always' limits stay.
     $form.Add_FormClosing({
         $script:timer.Stop()
+        $script:speedTimer.Stop()
+        [ThrottleTray.NetMonitor]::Stop()
         if ($script:canEdit) {
             try { Sync-Policies $script:cfg $false -DryRun:$script:dryRun | Out-Null } catch { }
         }
@@ -436,13 +791,15 @@ function Show-App {
     Update-Status
 
     if ($script:Snapshot) {
-        # Draw the window to a picture without ever showing it (no focus stealing).
+        # Picture of the window, drawn off-screen: no focus stealing, nothing on the taskbar.
         function Initialize-Handles($Ctl) { [void]$Ctl.Handle; foreach ($child in $Ctl.Controls) { Initialize-Handles $child } }
+        $form.ShowInTaskbar = $false   # before the window exists: changing it later rebuilds the window
         Initialize-Handles $form
         $form.PerformLayout()
+        if ($script:monitorOn) { Start-Sleep -Seconds 4 }   # collect a few seconds of live speeds first
         Update-List
-        $bmp = New-Object Drawing.Bitmap($form.Width, $form.Height)
-        $form.DrawToBitmap($bmp, (New-Object Drawing.Rectangle(0, 0, $form.Width, $form.Height)))
+        [ThrottleTray.NetMonitor]::Stop()
+        $bmp = [ThrottleTray.Ui]::Capture($form)
         $bmp.Save($script:Snapshot, [Drawing.Imaging.ImageFormat]::Png)
         $bmp.Dispose()
         $form.Dispose()
@@ -477,6 +834,7 @@ function Show-App {
     })
 
     $timer.Start()
+    $speedTimer.Start()
     $sig.Start()
     $tray.Visible = $true
     if (-not $script:Minimized) { $form.Show() }
@@ -497,6 +855,18 @@ function Invoke-SelfTest {
     "Policies we own:      $(@(Get-OurPolicies).Count)"
     "Plan (not applied):"
     Sync-Policies $cfg $game -DryRun | ForEach-Object { "  $_" }
+    "Pool:                 download $($cfg.PoolDownMbps) Mbps, upload $($cfg.PoolUpMbps) Mbps (tested: $(if ($cfg.PoolTestedAt) { $cfg.PoolTestedAt } else { 'no' }))"
+    if (-not (Test-Admin)) { "Live speeds:          need administrator rights"; return }
+    $script:monitorOn = [ThrottleTray.NetMonitor]::Start()
+    if (-not $script:monitorOn) { "Live speeds:          unavailable: $([ThrottleTray.NetMonitor]::LastError)"; return }
+    Start-Sleep -Seconds 5
+    $rates = Get-AppRates
+    $t = [ThrottleTray.NetMonitor]::TotalRate($script:AvgSeconds)
+    [ThrottleTray.NetMonitor]::Stop()
+    "Live speeds (5-second sample): all apps download $(Format-Rate ($t[0] * 8 / 1e6) -ShowZero), upload $(Format-Rate ($t[1] * 8 / 1e6) -ShowZero)"
+    ($rates.Values | Sort-Object { $_[0] + $_[1] } -Descending | Select-Object -First 10 |
+        ForEach-Object { [pscustomobject]@{ App = $_[2]; Download = Format-Rate $_[0]; Upload = Format-Rate $_[1] } } |
+        Format-Table -AutoSize | Out-String).TrimEnd()
 }
 
 # ---------------------------------------------------------------- main
@@ -504,7 +874,7 @@ function Invoke-SelfTest {
 if ($MyInvocation.InvocationName -eq '.') { return }   # dot-sourced for testing: load functions only
 
 try {
-    if ($SelfTest) { Invoke-SelfTest; return }
+    if ($SelfTest) { Initialize-Helpers; Invoke-SelfTest; return }
 
     $isAdmin = Test-Admin
     if (-not $isAdmin -and -not $ReadOnly -and -not $Snapshot) {
@@ -518,6 +888,8 @@ try {
     }
     $script:canEdit = $isAdmin -or [bool]$Snapshot
     $script:dryRun  = -not $isAdmin
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    Initialize-Helpers
     Show-App
 } catch {
     Add-Type -AssemblyName System.Windows.Forms

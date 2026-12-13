@@ -24,13 +24,20 @@ $shortcut     = Join-Path $programs "$appName.lnk"
 $exe          = Join-Path $dest 'ThrottleTrayLite.exe'
 $uninstallExe = Join-Path $dest 'Uninstall.exe'
 $regKey       = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\ThrottleTrayLite'
-$files        = 'ThrottleTrayLite.exe', 'ThrottleTrayLite.ps1', 'ThrottleTrayLite.ico'
+$files        = 'ThrottleTrayLite.exe', 'ThrottleTrayLite.ps1', 'ThrottleTrayLite.ico', 'NetMonitor.cs'
 
 $ourPolicies  = 'ThrottleTray_*', 'ThrottleTrayGame_*', 'ThrottleTrayPriority_*'
+$eventSession = 'ThrottleTrayLite-NetMonitor'   # the app's live-speed event session (NetMonitor.cs)
 
 function Stop-AppCopies {
-    Get-Process | Where-Object { $_.Id -ne $PID -and $_.Path -and $_.Path.StartsWith("$dest\", [StringComparison]::OrdinalIgnoreCase) } |
-        Stop-Process -Force -ErrorAction SilentlyContinue
+    $running = @(Get-Process | Where-Object { $_.Id -ne $PID -and $_.Path -and $_.Path.StartsWith("$dest\", [StringComparison]::OrdinalIgnoreCase) })
+    if ($running.Count -eq 0) { return }
+    $running | Stop-Process -Force -ErrorAction SilentlyContinue
+    # A force-closed app can't stop its live-speed event session, so stop it here.
+    try {
+        Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\logman.exe') -ArgumentList 'stop', $eventSession, '-ets' `
+            -WindowStyle Hidden -Wait -ErrorAction Stop
+    } catch { }
     Start-Sleep -Milliseconds 500
 }
 
