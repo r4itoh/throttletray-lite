@@ -39,23 +39,26 @@ The list shows every app that has a network connection open right now, with its 
 **Upload** speed. Click a column header to sort by it; for example, click **Upload** to find what's
 using your upload.
 
-To limit an app:
+To limit apps:
 
-1. Select an app. You can double-click it to jump straight to the limit box.
+1. Select an app. To select several, use Ctrl+click or Shift+click like in File Explorer, or
+   Ctrl+A for all of them. You can double-click an app to jump straight to the limit box.
 2. Set **Upload limit (Mbps)**.
 3. Choose **Apply**:
    - **Always**: the limit stays on, even after you restart.
    - **Only while gaming**: the limit turns on when your priority game starts and off when it
      closes. ThrottleTray Lite has to be running for this, so minimize it to the tray instead of
      closing it.
-4. Click **Set limit**.
+4. Click **Set limit**. With several apps selected, each of them gets the same limit.
 
-**Priority game** is the game you want to protect. It's VALORANT by default; type the `.exe` name
-of any other game to change it. With **Tag its packets as high priority (DSCP 46)** checked, the
+**Priority game** is the game you want to protect. It's VALORANT by default. To change it, pick
+your game from the dropdown, which lists the apps in the list, or type its `.exe` name if it isn't
+running yet. With **Tag its packets as high priority (DSCP 46)** checked, the
 game's traffic is marked as high priority. That only helps if your router uses those marks; many
 home routers ignore them.
 
-**Remove limit** clears one app's limit, and **Remove all limits** clears all of them.
+**Remove limit** clears the limit of the selected apps, and **Remove all limits** clears every
+limit.
 
 ## What it can't do
 

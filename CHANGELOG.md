@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-13
+
+### Added
+
+- Select several apps at once, like files in File Explorer (Ctrl+click, Shift+click, Ctrl+A), and
+  set or remove the same limit on all of them. The buttons say how many apps they'll change.
+
+### Changed
+
+- **Priority game** is now a dropdown of the apps in the list. You can still type the `.exe` name
+  of a game that isn't running yet. Picking an app that has a limit asks before removing the limit.
+
 ## [1.1.0] - 2026-12-13
 
 ### Added
@@ -41,6 +53,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `ThrottleTrayLite-Setup.exe` installer: Start menu entry, optional start with Windows, and
   uninstall from Settings > Apps.
 
-[Unreleased]: https://github.com/r4itoh/throttletray-lite/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/r4itoh/throttletray-lite/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/r4itoh/throttletray-lite/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/r4itoh/throttletray-lite/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/r4itoh/throttletray-lite/releases/tag/v1.0.0

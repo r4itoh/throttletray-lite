@@ -348,6 +348,8 @@ function Update-List {
         }
     } finally { $list.EndUpdate() }
     Update-Speeds
+    # Keep the game dropdown's choices current, but never while someone is using it.
+    if ($script:cmbGame -and -not $script:cmbGame.ContainsFocus -and -not $script:cmbGame.DroppedDown) { Update-GameChoices }
 }
 
 # Live speeds in the list and the connection section. Runs every 2 seconds.
@@ -445,6 +447,66 @@ function Update-Tested {
         try { $when = [datetime]::Parse($script:cfg.PoolTestedAt, $null, [Globalization.DateTimeStyles]::RoundtripKind).ToLocalTime() } catch { }
     }
     $script:lblTested.Text = if ($when) { 'Tested ' + $when.ToString('g') } elseif ($script:cfg.PoolDownMbps -gt 0) { 'Set by hand' } else { 'Not tested yet' }
+}
+
+# Asks a yes/no question. (Its own function so the tests can answer it.)
+function Show-Question([string]$Text) {
+    [Windows.Forms.MessageBox]::Show($Text, 'ThrottleTray Lite', 'YesNo', 'Question') -eq 'Yes'
+}
+
+# The apps selected in the list. Ctrl+click and Shift+click select several, like in File Explorer.
+function Get-SelectedApps {
+    @($script:list.SelectedItems | ForEach-Object { $_.Text })
+}
+
+# The Set and Remove buttons say how many apps they'll change when several are selected.
+function Update-SelectionButtons {
+    $n = $script:list.SelectedItems.Count
+    $script:btnSet.Text = if ($n -gt 1) { "Set $n limits" } else { 'Set limit' }
+    $script:btnRemove.Text = if ($n -gt 1) { "Remove $n limits" } else { 'Remove limit' }
+}
+
+# Fills the priority game dropdown with the apps in the list, A to Z.
+function Update-GameChoices {
+    $box = $script:cmbGame
+    if (-not $box) { return }
+    $names = @(@($script:rows.Values | ForEach-Object { $_.Text }) + @($script:cfg.PriorityApp) |
+        Where-Object { $_ } | Sort-Object -Unique)
+    if ((@($box.Items) -join '|') -eq ($names -join '|')) { return }
+    $text = $box.Text
+    $box.BeginUpdate()
+    try {
+        $box.Items.Clear()
+        $box.Items.AddRange([object[]]$names)
+    } finally { $box.EndUpdate() }
+    $box.Text = $text
+}
+
+# Makes an app the priority game: one picked from the dropdown, or a typed .exe name.
+function Set-PriorityGame([string]$Name) {
+    if ($script:settingGame) { return }
+    $box = $script:cmbGame
+    $v = $Name.Trim()
+    if ($v -and -not $v.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { $v += '.exe' }
+    if (-not $v -or $v -eq $script:cfg.PriorityApp) { $box.Text = $script:cfg.PriorityApp; return }
+    $row = $script:rows[$v.ToLowerInvariant()]
+    if ($row) { $v = $row.Text }   # use the name as the list spells it
+    $script:settingGame = $true
+    try {
+        # A game can't be limited and prioritized at once.
+        if (Find-Rule $v) {
+            if (-not (Show-Question "$v has an upload limit. Remove the limit and make it your priority game?")) {
+                $box.Text = $script:cfg.PriorityApp
+                return
+            }
+            $script:cfg.Rules = @($script:cfg.Rules | Where-Object { $_.App -ine $v })
+        }
+        $script:cfg.PriorityApp = $v
+        $box.Text = $v
+        $script:gameOn = Test-GameRunning $script:cfg
+        Save-Config $script:cfg
+        Invoke-Sync; Update-List; Update-Status
+    } finally { $script:settingGame = $false }
 }
 
 function Show-App {
@@ -562,7 +624,7 @@ function Show-App {
     $tips.SetToolTip($script:lblBudget, 'The most the apps you''ve limited can upload in total. Whatever is left over is free for your game.')
 
     $list = New-Object Windows.Forms.ListView
-    $list.View = 'Details'; $list.FullRowSelect = $true; $list.MultiSelect = $false
+    $list.View = 'Details'; $list.FullRowSelect = $true; $list.MultiSelect = $true
     $list.HideSelection = $false; $list.Dock = 'Fill'
     $widths = 240, 90, 90, 115, 95, 100, 160
     for ($i = 0; $i -lt $script:Columns.Count; $i++) {
@@ -599,24 +661,32 @@ function Show-App {
     $script:cmb = Add-Control $cmb 268 11 150 24
     $form.Add_Shown({ if ($script:cmb.SelectedIndex -lt 0) { $script:cmb.SelectedIndex = 1 } })
 
+    # Wide enough for "Remove 12 limits" when several apps are selected.
     $btnSet = New-Object Windows.Forms.Button; $btnSet.Text = 'Set limit'
-    [void](Add-Control $btnSet 430 9 90 28)
+    $script:btnSet = Add-Control $btnSet 430 9 100 28
     $btnRemove = New-Object Windows.Forms.Button; $btnRemove.Text = 'Remove limit'
-    [void](Add-Control $btnRemove 526 9 100 28)
+    $script:btnRemove = Add-Control $btnRemove 536 9 116 28
     $btnRefresh = New-Object Windows.Forms.Button; $btnRefresh.Text = 'Refresh'
-    [void](Add-Control $btnRefresh 632 9 130 28)
+    [void](Add-Control $btnRefresh 658 9 104 28)
 
+    # Pick the game from the apps in the list, or type the .exe name of one that isn't running.
     $lbl = New-Object Windows.Forms.Label; $lbl.Text = 'Priority game:'; $lbl.TextAlign = 'MiddleLeft'
     [void](Add-Control $lbl 10 46 130 26)
-    $txtGame = New-Object Windows.Forms.TextBox; $txtGame.Text = $script:cfg.PriorityApp
-    $script:txtGame = Add-Control $txtGame 140 48 278 24
+    $cmbGame = New-Object Windows.Forms.ComboBox
+    $cmbGame.DropDownStyle = 'DropDown'
+    $cmbGame.MaxDropDownItems = 16
+    $cmbGame.AutoCompleteMode = 'SuggestAppend'
+    $cmbGame.AutoCompleteSource = 'ListItems'
+    $script:cmbGame = Add-Control $cmbGame 140 48 278 24
+    $cmbGame.Text = $script:cfg.PriorityApp
+    $tips.SetToolTip($cmbGame, "Pick your game from the apps in the list, or type its .exe name if it isn't running yet.")
     $chkTag = New-Object Windows.Forms.CheckBox; $chkTag.Text = 'Tag its packets as high priority (DSCP 46)'
     $chkTag.Checked = [bool]$script:cfg.TagPriority
     $script:chkTag = Add-Control $chkTag 430 47 332 26
 
     $note = New-Object Windows.Forms.Label
     $note.ForeColor = [Drawing.Color]::DimGray
-    $note.Text = "Select an app, pick a limit and click Set limit. Limits cap how fast an app can upload. " +
+    $note.Text = "Select an app (Ctrl+click or Shift+click for several, Ctrl+A for all), pick a limit and click Set limit. Limits cap how fast an app can upload. " +
                  "'Only while gaming' limits turn on when your game starts and off when it closes, so keep the app running: minimizing sends it to the tray. " +
                  "'Always' limits stay on even after you exit. Downloads are shown but can't be limited: that needs a packet driver, which Riot Vanguard may flag. " +
                  "Click a column to sort."
@@ -633,7 +703,7 @@ function Show-App {
     $list.BringToFront()
 
     if (-not $script:canEdit) {
-        foreach ($c in @($num, $cmb, $btnSet, $btnRemove, $btnClear, $txtGame, $chkTag, $script:numPoolDown, $script:numPoolUp, $script:btnTest)) { $c.Enabled = $false }
+        foreach ($c in @($num, $cmb, $btnSet, $btnRemove, $btnClear, $cmbGame, $chkTag, $script:numPoolDown, $script:numPoolUp, $script:btnTest)) { $c.Enabled = $false }
     }
 
     # --- events
@@ -647,6 +717,16 @@ function Show-App {
 
     # Double-click an app to jump straight to its limit.
     $list.Add_DoubleClick({ $script:num.Focus(); $script:num.Select(0, $script:num.Text.Length) })
+
+    # Ctrl+A selects every app, like in File Explorer.
+    $list.Add_KeyDown({
+        param($s, $e)
+        if ($e.Control -and $e.KeyCode -eq 'A') {
+            $e.SuppressKeyPress = $true
+            $s.BeginUpdate()
+            try { foreach ($i in $s.Items) { $i.Selected = $true } } finally { $s.EndUpdate() }
+        }
+    })
 
     $savePool = {
         if ($script:settingPool) { return }
@@ -694,9 +774,13 @@ function Show-App {
         Update-Tested; Update-Pool
     })
     $script:testTimer = $testTimer
+    # Show the limit of the app you clicked last, and how many apps the buttons will change.
     $list.Add_SelectedIndexChanged({
+        Update-SelectionButtons
         if ($script:list.SelectedItems.Count -eq 0) { return }
-        $rule = Find-Rule $script:list.SelectedItems[0].Text
+        $item = $script:list.FocusedItem
+        if (-not ($item -and $item.Selected)) { $item = $script:list.SelectedItems[0] }
+        $rule = Find-Rule $item.Text
         if ($rule) {
             $v = [math]::Min(1000, [math]::Max(0.1, [double]$rule.LimitMbps))
             $script:num.Value = [decimal]$v
@@ -704,26 +788,28 @@ function Show-App {
         }
     })
 
+    # Sets the same limit on every selected app. The priority game itself is never limited.
     $btnSet.Add_Click({
-        if ($script:list.SelectedItems.Count -eq 0) {
-            [Windows.Forms.MessageBox]::Show('Select an app in the list first.', 'ThrottleTray Lite') | Out-Null; return
+        $apps = @(Get-SelectedApps)
+        if ($apps.Count -eq 0) {
+            [Windows.Forms.MessageBox]::Show('Select one or more apps in the list first. Ctrl+click or Shift+click selects several.', 'ThrottleTray Lite') | Out-Null; return
         }
-        $app = $script:list.SelectedItems[0].Text
-        if ($app -ieq $script:cfg.PriorityApp) {
+        $apps = @($apps | Where-Object { $_ -ine $script:cfg.PriorityApp })
+        if ($apps.Count -eq 0) {
             [Windows.Forms.MessageBox]::Show("That's your priority game. Limit the other apps instead.", 'ThrottleTray Lite') | Out-Null; return
         }
         $mode = if ($script:cmb.SelectedIndex -eq 0) { 'Always' } else { 'Gaming' }
-        $rules = @($script:cfg.Rules | Where-Object { $_.App -ine $app })
-        $rules += New-Rule $app ([double]$script:num.Value) $mode
+        $rules = @($script:cfg.Rules | Where-Object { $_.App -notin $apps })
+        foreach ($app in $apps) { $rules += New-Rule $app ([double]$script:num.Value) $mode }
         $script:cfg.Rules = $rules
         Save-Config $script:cfg
         Invoke-Sync; Update-List; Update-Status
     })
 
     $btnRemove.Add_Click({
-        if ($script:list.SelectedItems.Count -eq 0) { return }
-        $app = $script:list.SelectedItems[0].Text
-        $script:cfg.Rules = @($script:cfg.Rules | Where-Object { $_.App -ine $app })
+        $apps = @(Get-SelectedApps)
+        if ($apps.Count -eq 0) { return }
+        $script:cfg.Rules = @($script:cfg.Rules | Where-Object { $_.App -notin $apps })
         Save-Config $script:cfg
         Invoke-Sync; Update-List; Update-Status
     })
@@ -738,16 +824,18 @@ function Show-App {
 
     $btnRefresh.Add_Click({ Update-List; Update-Status })
 
-    $script:txtGame.Add_Leave({
-        $v = $script:txtGame.Text.Trim()
-        if ($v -and -not $v.EndsWith('.exe', [StringComparison]::OrdinalIgnoreCase)) { $v += '.exe' }
-        if (-not $v -or $v -eq $script:cfg.PriorityApp) { $script:txtGame.Text = $script:cfg.PriorityApp; return }
-        $script:cfg.PriorityApp = $v
-        $script:txtGame.Text = $v
-        $script:gameOn = Test-GameRunning $script:cfg
-        Save-Config $script:cfg
-        Invoke-Sync; Update-List; Update-Status
+    # Priority game: a pick from the dropdown applies at once; a typed name applies on Enter or
+    # when you click away.
+    $script:cmbGame.Add_DropDown({ Update-GameChoices })
+    $script:cmbGame.Add_DropDownClosed({
+        # Run after the pick has landed in the box.
+        [void]$script:form.BeginInvoke([Action]{ Set-PriorityGame $script:cmbGame.Text })
     })
+    $script:cmbGame.Add_KeyDown({
+        param($s, $e)
+        if ($e.KeyCode -eq 'Return') { $e.SuppressKeyPress = $true; Set-PriorityGame $s.Text }
+    })
+    $script:cmbGame.Add_Leave({ Set-PriorityGame $script:cmbGame.Text })
 
     $script:chkTag.Add_CheckedChanged({
         $script:cfg.TagPriority = $script:chkTag.Checked
