@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-13
+
+### Added
+
+- Search box above the app list: type part of an app's name to show only the apps that match.
+  Ctrl+F jumps to it, Esc clears it, and Down or Enter moves into the list. Ctrl+A and the Set and
+  Remove buttons only affect the apps shown.
+
 ## [1.2.0] - 2026-12-13
 
 ### Added
@@ -53,7 +61,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `ThrottleTrayLite-Setup.exe` installer: Start menu entry, optional start with Windows, and
   uninstall from Settings > Apps.
 
-[Unreleased]: https://github.com/r4itoh/throttletray-lite/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/r4itoh/throttletray-lite/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/r4itoh/throttletray-lite/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/r4itoh/throttletray-lite/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/r4itoh/throttletray-lite/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/r4itoh/throttletray-lite/releases/tag/v1.0.0

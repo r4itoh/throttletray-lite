@@ -567,6 +567,16 @@ namespace ThrottleTray
             SendMessage(bar.Handle, 0x410 /* PBM_SETSTATE */, (IntPtr)state, IntPtr.Zero);
         }
 
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, string lParam);
+
+        // Grey hint text in an empty text box, kept while it has focus (EM_SETCUEBANNER).
+        public static void SetCue(TextBox box, string text)
+        {
+            if (box.IsHandleCreated) SendMessage(box.Handle, 0x1501, (IntPtr)1, text);
+            box.HandleCreated += delegate { SendMessage(box.Handle, 0x1501, (IntPtr)1, text); };
+        }
+
         // Stops a list from flickering when its numbers update.
         public static void DoubleBuffer(Control control)
         {

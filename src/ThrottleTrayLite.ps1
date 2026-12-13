@@ -318,8 +318,40 @@ function Update-Row($Item, [string]$App, $Tcp, $Udp) {
 function Add-Row([string]$App) {
     $item = New-Row $App
     $script:rows[$App.ToLowerInvariant()] = $item
-    [void]$script:list.Items.Add($item)
+    if (Test-RowMatch $item) { [void]$script:list.Items.Add($item) }
     $item
+}
+
+# Whether a row matches the search box: its app name contains the text, in any letter case.
+function Test-RowMatch($Item) {
+    $q = if ($script:search) { $script:search.Text.Trim() } else { '' }
+    (-not $q) -or $Item.Text.IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -ge 0
+}
+
+# Shows only the rows that match the search box. The others stay in $script:rows, so their
+# speeds and limits keep updating, but leave the list (and its selection).
+function Update-Filter {
+    $list = $script:list
+    $list.BeginUpdate()
+    try {
+        foreach ($item in @($script:rows.Values)) {
+            $show = Test-RowMatch $item
+            if ($show -and -not $item.ListView) { [void]$list.Items.Add($item) }
+            elseif (-not $show -and $item.ListView) { $item.Selected = $false; $list.Items.Remove($item) }
+        }
+        $list.Sort()
+    } finally { $list.EndUpdate() }
+    Update-MatchCount
+}
+
+# "Showing 3 of 18 apps" next to the search box while it has text in it.
+function Update-MatchCount {
+    if (-not $script:lblMatches) { return }
+    $q = $script:search.Text.Trim()
+    $shown = $script:list.Items.Count
+    $script:lblMatches.Text = if (-not $q) { '' }
+        elseif ($shown -eq 0) { "No apps match `"$q`"." }
+        else { "Showing $shown of $($script:rows.Count) apps" }
 }
 
 # Full refresh: which apps are listed, their connections and limits. Runs every 15 seconds.
@@ -339,7 +371,11 @@ function Update-List {
     $list.BeginUpdate()
     try {
         foreach ($key in @($script:rows.Keys)) {
-            if (-not $want.ContainsKey($key)) { $list.Items.Remove($script:rows[$key]); $script:rows.Remove($key) }
+            if (-not $want.ContainsKey($key)) {
+                $old = $script:rows[$key]
+                if ($old.ListView) { $list.Items.Remove($old) }   # rows hidden by the search aren't in the list
+                $script:rows.Remove($key)
+            }
         }
         foreach ($key in $want.Keys) {
             $row = $want[$key]
@@ -376,6 +412,7 @@ function Update-Speeds {
         }
         $list.Sort()
     } finally { $list.EndUpdate() }
+    Update-MatchCount
     Update-Pool
     Update-TrayText
 }
@@ -537,8 +574,9 @@ function Show-App {
 
     $form = New-Object Windows.Forms.Form
     $form.Text = 'ThrottleTray Lite'
-    $form.ClientSize = New-Object Drawing.Size(920, 676)
-    $form.MinimumSize = New-Object Drawing.Size(940, 560)
+    $form.ClientSize = New-Object Drawing.Size(920, 708)
+    $form.MinimumSize = New-Object Drawing.Size(940, 592)
+    $form.KeyPreview = $true   # for Ctrl+F
     $form.StartPosition = 'CenterScreen'
     $form.Font = New-Object Drawing.Font('Segoe UI', 9)
     if (Test-Path -LiteralPath $script:IconPath) { $form.Icon = New-Object Drawing.Icon($script:IconPath) }
@@ -623,6 +661,25 @@ function Show-App {
     $tips.SetToolTip($script:barUp, 'How much of your upload pool all apps are using right now.')
     $tips.SetToolTip($script:lblBudget, 'The most the apps you''ve limited can upload in total. Whatever is left over is free for your game.')
 
+    # --- Search box: shows only the apps whose name contains what you type.
+    $searchPanel = New-Object Windows.Forms.Panel
+    $searchPanel.Size = New-Object Drawing.Size($form.ClientSize.Width, 32)
+    $searchPanel.Dock = 'Top'
+    $search = New-Object Windows.Forms.TextBox
+    $search.Location = New-Object Drawing.Point(9, 3)
+    $search.Size = New-Object Drawing.Size(300, 24)
+    [ThrottleTray.Ui]::SetCue($search, 'Search apps (Ctrl+F)')
+    $tips.SetToolTip($search, 'Type part of an app''s name to show only the apps that match. Esc clears it.')
+    $searchPanel.Controls.Add($search)
+    $script:search = $search
+    $lblMatches = New-Object Windows.Forms.Label
+    $lblMatches.Location = New-Object Drawing.Point(320, 3)
+    $lblMatches.Size = New-Object Drawing.Size(420, 23)
+    $lblMatches.TextAlign = 'MiddleLeft'
+    $lblMatches.ForeColor = [Drawing.Color]::DimGray
+    $searchPanel.Controls.Add($lblMatches)
+    $script:lblMatches = $lblMatches
+
     $list = New-Object Windows.Forms.ListView
     $list.View = 'Details'; $list.FullRowSelect = $true; $list.MultiSelect = $true
     $list.HideSelection = $false; $list.Dock = 'Fill'
@@ -694,9 +751,10 @@ function Show-App {
     $btnClear = New-Object Windows.Forms.Button; $btnClear.Text = 'Remove all limits'
     [void](Add-Control $btnClear 632 86 130 28)
 
-    # Docking order: the panel at the bottom, then the status line and the connection section at
-    # the top, and the list fills the rest.
+    # Docking order: the panel at the bottom, then the status line, the connection section and the
+    # search box at the top, and the list fills the rest.
     $form.Controls.Add($list)
+    $form.Controls.Add($searchPanel)
     $form.Controls.Add($poolPanel)
     $form.Controls.Add($status)
     $form.Controls.Add($panel)
@@ -718,7 +776,27 @@ function Show-App {
     # Double-click an app to jump straight to its limit.
     $list.Add_DoubleClick({ $script:num.Focus(); $script:num.Select(0, $script:num.Text.Length) })
 
-    # Ctrl+A selects every app, like in File Explorer.
+    # Search: filters as you type. Esc clears it; Down or Enter moves into the list.
+    $script:search.Add_TextChanged({ Update-Filter })
+    $script:search.Add_KeyDown({
+        param($s, $e)
+        if ($e.KeyCode -eq 'Escape') { $e.SuppressKeyPress = $true; $s.Clear() }
+        elseif (($e.KeyCode -eq 'Down' -or $e.KeyCode -eq 'Return') -and $script:list.Items.Count -gt 0) {
+            $e.SuppressKeyPress = $true
+            $script:list.Focus() | Out-Null
+            if ($script:list.SelectedItems.Count -eq 0) {
+                $first = $script:list.Items[0]
+                $first.Selected = $true; $first.Focused = $true
+            }
+        }
+    })
+    # Ctrl+F jumps to the search box from anywhere in the window.
+    $form.Add_KeyDown({
+        param($s, $e)
+        if ($e.Control -and $e.KeyCode -eq 'F') { $e.SuppressKeyPress = $true; $script:search.Focus() | Out-Null; $script:search.SelectAll() }
+    })
+
+    # Ctrl+A selects every app shown, like in File Explorer.
     $list.Add_KeyDown({
         param($s, $e)
         if ($e.Control -and $e.KeyCode -eq 'A') {

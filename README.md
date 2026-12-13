@@ -10,7 +10,7 @@ use. It uses Windows' built-in traffic rules (QoS policies), so there's no drive
 ## Download
 
 **[Download ThrottleTrayLite-Setup.exe](https://github.com/r4itoh/throttletray-lite/releases/latest/download/ThrottleTrayLite-Setup.exe)**
-(Windows 10 or 11, about 140 KB). All versions are on the [Releases](https://github.com/r4itoh/throttletray-lite/releases) page.
+(Windows 10 or 11, about 150 KB). All versions are on the [Releases](https://github.com/r4itoh/throttletray-lite/releases) page.
 
 1. Run the file and click **Yes** when Windows asks for administrator rights.
 2. Click **Install**.
@@ -38,6 +38,9 @@ Speeds are averages over the last 10 seconds. They need administrator rights, li
 The list shows every app that has a network connection open right now, with its **Download** and
 **Upload** speed. Click a column header to sort by it; for example, click **Upload** to find what's
 using your upload.
+
+To find an app quickly, type part of its name in the search box above the list (or press Ctrl+F).
+Only the apps that match are shown. Esc clears the search.
 
 To limit apps:
 
