@@ -6,6 +6,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-13
+
+### Added
+
+- **Processor tab**: a free, open-source take on what Process Lasso does, next to the Network tab.
+  - A list of every running app with its processor use, memory, number of processes, priority and
+    CPU cores, busiest first. Search, multi-select and End task work as on the Network tab.
+  - **Rules** set an app's priority (Low to High), the CPU cores it runs on and efficiency mode,
+    every time it starts. They apply **Always** or **Only while gaming**. Removing a rule puts
+    running apps back the way they were. Rules can match a whole folder, such as
+    `*\steamapps\common\*`.
+  - **CPU cores** offers the groups of cores that share a cache, labelled on chips like the Ryzen
+    7950X3D (the 3D V-Cache cores for games, the others for clock speed), or **Choose cores...**
+  - **Auto-balance**: when the processor is over 70% busy, a background app using 8% or more drops
+    to Below normal until it calms down. Never your game, the window you're using, or apps with a
+    rule.
+  - **Switch the power plan** to the one you pick while your game runs, and back afterwards.
+  - **Import from Process Lasso** copies its priority and CPU core rules. While Process Lasso runs,
+    auto-balance pauses and the tab says so, since the two would undo each other's changes.
+  - **All rules...** lists every rule, including ones for apps that aren't running.
+
+### Changed
+
+- Updating or uninstalling now asks the running app to close first, so it can put calmed apps and
+  the power plan back. Uninstalling also puts the power plan back if the app had switched it.
+
 ## [1.3.2] - 2026-12-13
 
 ### Fixed
@@ -82,7 +108,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `ThrottleTrayLite-Setup.exe` installer: Start menu entry, optional start with Windows, and
   uninstall from Settings > Apps.
 
-[Unreleased]: https://github.com/r4itoh/throttletray-lite/compare/v1.3.2...HEAD
+[Unreleased]: https://github.com/r4itoh/throttletray-lite/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/r4itoh/throttletray-lite/compare/v1.3.2...v1.4.0
 [1.3.2]: https://github.com/r4itoh/throttletray-lite/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/r4itoh/throttletray-lite/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/r4itoh/throttletray-lite/compare/v1.2.0...v1.3.0

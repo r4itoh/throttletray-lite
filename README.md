@@ -7,6 +7,11 @@ sync), give it an upload limit, and choose whether the limit is always on or onl
 gaming. It shows every app's live download and upload speed, and how much of your connection is in
 use. It uses Windows' built-in traffic rules (QoS policies), so there's no driver to install.
 
+The **Processor** tab is a free, open-source take on what Process Lasso does: set an app's
+priority, the CPU cores it runs on (for example, the cache cores of a Ryzen X3D chip) and efficiency
+mode, every time it starts. Auto-balance keeps the PC responsive when a background app hogs the
+processor. It can also switch power plans while you play.
+
 ![ThrottleTray Lite while VALORANT is running: live download and upload speeds for each app, upload limits on Discord, Steam, Epic Games Launcher and OneDrive, and two apps selected to limit together](docs/screenshot.png)
 
 *VALORANT is running, so its "only while gaming" limits are on. The list is sorted by upload, and
@@ -15,7 +20,7 @@ Chrome and Spotify are selected to get the same limit.*
 ## Download
 
 **[Download ThrottleTrayLite-Setup.exe](https://github.com/r4itoh/throttletray-lite/releases/latest/download/ThrottleTrayLite-Setup.exe)**
-(Windows 10 or 11, about 150 KB). All versions are on the [Releases](https://github.com/r4itoh/throttletray-lite/releases) page.
+(Windows 10 or 11, about 250 KB). All versions are on the [Releases](https://github.com/r4itoh/throttletray-lite/releases) page.
 
 1. Run the file and click **Yes** when Windows asks for administrator rights.
 2. Click **Install**.
@@ -76,6 +81,46 @@ limit.
 app or press Delete. It asks first, and it won't end apps Windows needs, such as `svchost.exe` or
 `lsass.exe`.
 
+### The Processor tab
+
+The list shows every running app with its processor use (**CPU**, as a share of the whole
+processor), **Memory**, number of **Processes**, **Priority** and the **CPU cores** it may run on.
+It's sorted busiest first. Search, multi-select, Ctrl+A, End task and Delete work as on the Network
+tab.
+
+To give apps a rule:
+
+1. Select one or more apps.
+2. Choose any of:
+   - **Priority**: Low, Below normal, Normal, Above normal or High.
+   - **CPU cores**: all cores, one of the groups of cores that share a cache, or **Choose cores...**
+     to tick them one by one. On chips with two kinds of cores, like the Ryzen 7950X3D and 7900X3D,
+     the groups are labelled: the cores with the big 3D V-Cache are usually best for games, and the
+     others have the higher clock speed.
+   - **Efficiency mode**, as in Task Manager: Windows runs the app slowly and power-efficiently.
+3. Choose **Apply**: **Always**, or **Only while gaming** (while your priority game runs).
+4. Click **Set rule**.
+
+Rules apply every time the app starts (within a second), and again if the app changes its own
+priority back. Remove a rule and running apps go back to how they were. **All rules...** lists every
+rule, including ones for apps that aren't running, to look over or remove.
+
+**Auto-balance** is on by default. When the processor is over 70% busy, a background app using 8% or
+more of it for 2 seconds drops to Below normal, until it calms down. Your priority game, the window
+you're using, apps with a rule and the parts of Windows that keep the desktop responsive are never
+touched.
+
+**While your game runs, switch the power plan to** switches to the plan you pick (Ultimate or High
+performance, say) when your priority game starts, and back to the plan you had when it closes.
+
+**Import from Process Lasso** shows up when Process Lasso is installed. It copies Process Lasso's
+priority and CPU core rules, including rules for whole folders such as `*\steamapps\common\*`
+(every Steam game). Process Lasso itself isn't changed. While Process Lasso is running,
+auto-balance pauses and the tab says so, because the two would undo each other's changes: import
+its rules, then quit it.
+
+Anti-cheat software may block changes to some games. The list then shows the rule as blocked.
+
 ## What it can't do
 
 - **Limit downloads.** It shows each app's download speed, but Windows' QoS rules can only slow down
@@ -85,6 +130,13 @@ app or press Delete. It asks first, and it won't end apps Windows needs, such as
 - **Separate copies of one app.** Limits match a program's file name (for example `Discord.exe`), so
   they apply to every copy of it.
 - **Changes without admin rights.** Without administrator rights it opens view-only.
+- **Everything Process Lasso does.** The Processor tab covers priorities, CPU cores, efficiency
+  mode, auto-balance and a power plan while gaming. It doesn't do I/O or memory priority, CPU sets,
+  Realtime priority, blocking or restarting apps, or limits on how many copies of an app run. It
+  handles up to 64 cores.
+- **Rules while it's closed.** Processor rules and auto-balance work while ThrottleTray Lite runs
+  (in the tray is fine). When you exit it, calmed apps and "only while gaming" rules go back to
+  normal, and "always" rules stay on the apps that are already running.
 
 ## Uninstall
 
@@ -103,7 +155,13 @@ settings and every limit it set.
   provider, the same source Resource Monitor uses), read through an event session named
   `ThrottleTrayLite-NetMonitor`. This only watches traffic; it doesn't change it. Traffic inside
   your PC (to 127.0.0.1) isn't counted. The code is in [src/NetMonitor.cs](src/NetMonitor.cs).
-- Settings, including your pool, are saved in `%ProgramData%\ThrottleTray Lite\settings.json`.
+- The Processor tab reads every process's processor time once a second with the same Windows call
+  Task Manager uses, and makes changes with Windows' documented process functions
+  (`SetPriorityClass`, `SetProcessAffinityMask` and `SetProcessInformation` for efficiency mode).
+  Power plans are switched with Windows' own `powercfg`. The code is in the `Processor` class of
+  [src/NetMonitor.cs](src/NetMonitor.cs).
+- Settings, including your pool and processor rules, are saved in
+  `%ProgramData%\ThrottleTray Lite\settings.json`.
 - The app installs to `C:\Program Files\ThrottleTray Lite`. "Start with Windows" is a scheduled
   task that runs it in the tray at sign-in with admin rights, so you don't get a prompt every time.
 - The app itself is a PowerShell and Windows Forms script ([src/ThrottleTrayLite.ps1](src/ThrottleTrayLite.ps1))
@@ -147,4 +205,5 @@ To publish a release:
 
 ## License
 
-[MIT](LICENSE). ThrottleTray Lite isn't affiliated with Riot Games.
+[MIT](LICENSE). ThrottleTray Lite isn't affiliated with Riot Games, or with Bitsum, the maker of
+Process Lasso.

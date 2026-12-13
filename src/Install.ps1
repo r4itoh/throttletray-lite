@@ -4,7 +4,8 @@
 
   Install:   copies the app to C:\Program Files\ThrottleTray Lite, adds a Start menu entry,
              registers it in Settings > Apps, and (optionally) starts it in the tray at sign-in.
-  Uninstall: removes all of that, every limit the app set, and its settings.
+  Uninstall: removes all of that, every limit the app set, and its settings, and puts the power
+             plan back if the app had switched it for a game.
 #>
 param(
     [switch]$Uninstall,
@@ -32,7 +33,14 @@ $eventSession = 'ThrottleTrayLite-NetMonitor'   # the app's live-speed event ses
 function Stop-AppCopies {
     $running = @(Get-Process | Where-Object { $_.Id -ne $PID -and $_.Path -and $_.Path.StartsWith("$dest\", [StringComparison]::OrdinalIgnoreCase) })
     if ($running.Count -eq 0) { return }
-    $running | Stop-Process -Force -ErrorAction SilentlyContinue
+    # Ask it to close first (1.4.0 and later listen for this), so it puts calmed apps and the power
+    # plan back and takes its tray icon away. Whatever is still running after 10 seconds is ended.
+    try {
+        $exitSignal = [Threading.EventWaitHandle]::OpenExisting('Local\ThrottleTrayLite.Exit')
+        [void]$exitSignal.Set(); $exitSignal.Dispose()
+        for ($i = 0; $i -lt 40 -and @($running | Where-Object { -not $_.HasExited }).Count; $i++) { Start-Sleep -Milliseconds 250 }
+    } catch { }
+    $running | Where-Object { -not $_.HasExited } | Stop-Process -Force -ErrorAction SilentlyContinue
     # A force-closed app can't stop its live-speed event session, so stop it here.
     try {
         Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\logman.exe') -ArgumentList 'stop', $eventSession, '-ets' `
@@ -68,6 +76,11 @@ try {
         if (Get-ScheduledTask -TaskName $appName -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName $appName -Confirm:$false }
         if (Test-Path -LiteralPath $shortcut) { Remove-Item -LiteralPath $shortcut -Force }
         Remove-Policies $ourPolicies
+        # If it switched the power plan for a game and couldn't switch it back, do it now.
+        try {
+            $cfg = Get-Content -LiteralPath (Join-Path $dataDir 'settings.json') -Raw -ErrorAction Stop | ConvertFrom-Json
+            if ($cfg.PlanBefore -match '^[0-9a-fA-F-]{36}$') { & powercfg.exe /setactive $cfg.PlanBefore | Out-Null }
+        } catch { }
         if (Test-Path -LiteralPath $regKey) { Remove-Item -LiteralPath $regKey -Recurse -Force }
         Remove-Folder $dest
         Remove-Folder $dataDir
@@ -94,7 +107,7 @@ try {
     $lnk.TargetPath = $exe
     $lnk.WorkingDirectory = $dest
     $lnk.IconLocation = "$exe,0"
-    $lnk.Description = 'Per-app upload limits'
+    $lnk.Description = 'Per-app upload limits and processor rules'
     $lnk.Save()
 
     if ($StartWithWindows) {

@@ -2,9 +2,12 @@
   ThrottleTray Lite
   Per-app upload limits for Windows, built on Windows' own QoS policies. No drivers.
   Shows each app's live download and upload speed, and how much of your connection is in use.
+  The Processor tab sets apps' priority, CPU cores and efficiency mode, balances busy background
+  apps, and can switch the power plan while the game runs.
   Normally started by ThrottleTrayLite.exe (from the Start menu, or in the tray at sign-in).
   Settings live in %ProgramData%\ThrottleTray Lite\settings.json.
-  Live speeds, the speed test and list sorting come from NetMonitor.cs (built into the exe).
+  Live speeds, the speed test, the Processor tab's engine and list sorting come from NetMonitor.cs
+  (built into the exe).
 
   Switches:
     -Minimized  start in the tray
@@ -33,10 +36,16 @@ $script:Columns        = 'App', 'Download', 'Upload', 'TCP connections', 'UDP so
 $script:rows           = @{}                        # lower-case exe name -> its row in the list
 $script:pidNames       = @{}                        # process ID -> exe name
 $script:monitorOn      = $false
+# The Processor tab
+$script:CpuColumns     = 'App', 'CPU', 'Memory', 'Processes', 'Priority', 'CPU cores', 'Rule', 'When'
+$script:cpuRows        = @{}                        # lower-case exe name -> its row in the Processor list
+$script:PriorityClasses = [ordered]@{ Idle = 0x40; BelowNormal = 0x4000; Normal = 0x20; AboveNormal = 0x8000; High = 0x80 }
+$script:PriorityLabels = [ordered]@{ '' = "Don't change"; Idle = 'Low'; BelowNormal = 'Below normal'; Normal = 'Normal'; AboveNormal = 'Above normal'; High = 'High' }
+$script:LassoConfig    = Join-Path $env:ProgramData 'ProcessLasso\config\prolasso.ini'
 
 # ---------------------------------------------------------------- helpers
 
-# Live speeds, the speed test and list sorting (NetMonitor.cs). ThrottleTrayLite.exe has them
+# Live speeds, the speed test, the processor engine and list sorting (NetMonitor.cs). ThrottleTrayLite.exe has them
 # built in; when this script runs on its own, they're compiled from the .cs file next to it.
 function Initialize-Helpers {
     if ('ThrottleTray.NetMonitor' -as [type]) { return }
@@ -73,10 +82,19 @@ function New-Rule([string]$App, [double]$LimitMbps, [string]$Mode) {
     [pscustomobject]@{ App = $App; LimitMbps = $LimitMbps; Mode = $Mode }
 }
 
+# A Processor tab rule. Priority is one of the $script:PriorityClasses keys, or '' to leave it;
+# Cores is like '0-15' or '' to leave them; App is an exe name or a pattern (see Processor.SetRules).
+function New-CpuRule([string]$App, [string]$Priority, [string]$Cores, [bool]$Efficiency, [string]$Mode) {
+    [pscustomobject]@{ App = $App; Priority = $Priority; Cores = $Cores; Efficiency = $Efficiency; Mode = $Mode }
+}
+
 function Read-Config {
     # PoolDownMbps / PoolUpMbps: the user's normal connection speed (their "pool"), 0 = unknown.
+    # GamePlan: power plan to switch to while the game runs ('' = don't). PlanBefore: the plan to go
+    # back to afterwards, kept here so it's put back even if ThrottleTray Lite was closed meanwhile.
     $cfg = [pscustomobject]@{ PriorityApp = 'VALORANT-Win64-Shipping.exe'; TagPriority = $true; Rules = @()
-                              PoolDownMbps = 0.0; PoolUpMbps = 0.0; PoolTestedAt = '' }
+                              PoolDownMbps = 0.0; PoolUpMbps = 0.0; PoolTestedAt = ''
+                              CpuRules = @(); AutoBalance = $true; GamePlan = ''; PlanBefore = '' }
     if (Test-Path -LiteralPath $script:ConfigPath) {
         try {
             $j = Get-Content -LiteralPath $script:ConfigPath -Raw | ConvertFrom-Json
@@ -91,6 +109,18 @@ function Read-Config {
                     New-Rule ([string]$r.App) ([double]$r.LimitMbps) $mode
                 }
             })
+            if ($null -ne $j.AutoBalance) { $cfg.AutoBalance = [bool]$j.AutoBalance }
+            if ($j.GamePlan) { $cfg.GamePlan = [string]$j.GamePlan }
+            if ($j.PlanBefore) { $cfg.PlanBefore = [string]$j.PlanBefore }
+            $cfg.CpuRules = @(foreach ($r in @($j.CpuRules)) {
+                if (-not ($r -and $r.App)) { continue }
+                $pri = if ([string]$r.Priority -in $script:PriorityClasses.Keys) { [string]$r.Priority } else { '' }
+                $mask = [ThrottleTray.Processor]::ParseCores([string]$r.Cores)
+                $cores = if ($mask) { [ThrottleTray.Processor]::FormatCores($mask) } else { '' }
+                if (-not $pri -and -not $cores -and -not $r.Efficiency) { continue }
+                $mode = if ($r.Mode -eq 'Gaming') { 'Gaming' } else { 'Always' }
+                New-CpuRule ([string]$r.App) $pri $cores ([bool]$r.Efficiency) $mode
+            })
         } catch { }
     }
     $cfg
@@ -100,7 +130,8 @@ function Save-Config($Cfg) {
     $dir = Split-Path -Parent $script:ConfigPath
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
     $out = [ordered]@{ PriorityApp = $Cfg.PriorityApp; TagPriority = [bool]$Cfg.TagPriority; Rules = @($Cfg.Rules)
-                       PoolDownMbps = [double]$Cfg.PoolDownMbps; PoolUpMbps = [double]$Cfg.PoolUpMbps; PoolTestedAt = [string]$Cfg.PoolTestedAt }
+                       PoolDownMbps = [double]$Cfg.PoolDownMbps; PoolUpMbps = [double]$Cfg.PoolUpMbps; PoolTestedAt = [string]$Cfg.PoolTestedAt
+                       CpuRules = @($Cfg.CpuRules); AutoBalance = [bool]$Cfg.AutoBalance; GamePlan = [string]$Cfg.GamePlan; PlanBefore = [string]$Cfg.PlanBefore }
     ConvertTo-Json -InputObject $out -Depth 4 | Set-Content -LiteralPath $script:ConfigPath -Encoding UTF8
 }
 
@@ -515,8 +546,10 @@ function Show-Question([string]$Text) {
     [Windows.Forms.MessageBox]::Show($Text, 'ThrottleTray Lite', 'YesNo', 'Question') -eq 'Yes'
 }
 
-# The apps selected in the list. Ctrl+click and Shift+click select several, like in File Explorer.
+# The apps selected in the list (of the tab that's open). Ctrl+click and Shift+click select
+# several, like in File Explorer.
 function Get-SelectedApps {
+    if ($script:tabs -and $script:tabs.SelectedTab -eq $script:tabCpu) { return @(Get-SelectedCpuApps) }
     @($script:list.SelectedItems | ForEach-Object { $_.Text })
 }
 
@@ -578,6 +611,7 @@ function Stop-SelectedApps {
     }
     Start-Sleep -Milliseconds 300   # let Windows close them before the list refreshes
     Update-List; Update-Status
+    if ($script:cpuList) { [ThrottleTray.Processor]::Refresh(); Update-CpuList }
     if ($failed) {
         Show-Message ("Windows wouldn't let ThrottleTray Lite end:`n`n" + (($failed | Select-Object -Unique) -join "`n")) 'Warning'
     }
@@ -626,6 +660,455 @@ function Set-PriorityGame([string]$Name) {
     } finally { $script:settingGame = $false }
 }
 
+# ---------------------------------------------------------------- the Processor tab
+
+# The apps' processor use (its own function so the picture for the README can use example data).
+function Get-CpuApps { [ThrottleTray.Processor]::Apps($true) }
+
+function Format-Cpu([double]$Pct) {
+    if ($Pct -lt 0.05) { return '' }
+    if ($Pct -lt 10) { return ('{0:0.0}%' -f $Pct) }
+    '{0:0}%' -f $Pct
+}
+
+function Find-CpuRule([string]$App) {
+    @($script:cfg.CpuRules | Where-Object { $_.App -ieq $App }) | Select-Object -First 1
+}
+
+# "High, cores 0-15, efficiency mode"
+function Get-CpuRuleText($Rule) {
+    $parts = @()
+    if ($Rule.Priority) { $parts += $script:PriorityLabels[$Rule.Priority] }
+    if ($Rule.Cores) { $parts += "cores $($Rule.Cores)" }
+    if ($Rule.Efficiency) { $parts += 'efficiency mode' }
+    $parts -join ', '
+}
+
+function Test-LassoRunning { [bool](Get-Process -Name ProcessGovernor -ErrorAction SilentlyContinue) }
+
+# Hands the rules that apply right now to the engine: 'Always' ones, plus 'Only while gaming'
+# ones while the game runs. Auto-balance pauses while Process Lasso runs, so the two don't fight.
+function Push-CpuRules([bool]$GameOn = $script:gameOn) {
+    $P = [ThrottleTray.Processor]
+    $P::Game = ([string]$script:cfg.PriorityApp).ToLowerInvariant()
+    $P::Balance = [bool]$script:cfg.AutoBalance -and -not $script:lassoOn
+    $list = foreach ($r in @($script:cfg.CpuRules)) {
+        if ($r.Mode -ne 'Always' -and -not $GameOn) { continue }
+        $class = if ($r.Priority) { [int]$script:PriorityClasses[$r.Priority] } else { 0 }
+        [ThrottleTray.ProcRule]::new($r.App, $class, [ThrottleTray.Processor]::ParseCores($r.Cores), [bool]$r.Efficiency)
+    }
+    $P::SetRules([ThrottleTray.ProcRule[]]@($list))
+}
+
+function Test-CpuRowMatch($Item) {
+    $q = if ($script:cpuSearch) { $script:cpuSearch.Text.Trim() } else { '' }
+    (-not $q) -or $Item.Text.IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -ge 0
+}
+
+function Update-CpuFilter {
+    $list = $script:cpuList
+    $list.BeginUpdate()
+    try {
+        foreach ($item in @($script:cpuRows.Values)) {
+            $show = Test-CpuRowMatch $item
+            if ($show -and -not $item.ListView) { [void]$list.Items.Add($item) }
+            elseif (-not $show -and $item.ListView) { $item.Selected = $false; $list.Items.Remove($item) }
+        }
+        $list.Sort()
+    } finally { $list.EndUpdate() }
+    Update-CpuMatchCount
+}
+
+function Update-CpuSortArrows {
+    for ($i = 0; $i -lt $script:CpuColumns.Count; $i++) {
+        $text = $script:CpuColumns[$i]
+        if ($i -eq $script:cpuSorter.Column) { $text += ' ' + $(if ($script:cpuSorter.Descending) { [char]0x25BC } else { [char]0x25B2 }) }
+        $script:cpuList.Columns[$i].Text = $text
+    }
+}
+
+function Update-CpuMatchCount {
+    if (-not $script:lblCpuMatches) { return }
+    $q = $script:cpuSearch.Text.Trim()
+    $shown = $script:cpuList.Items.Count
+    $script:lblCpuMatches.Text = if (-not $q) { '' }
+        elseif ($shown -eq 0) { "No apps match `"$q`"." }
+        else { "Showing $shown of $($script:cpuRows.Count) apps" }
+}
+
+# Every running app, with its processor use, memory, priority, cores and rule. Runs every 2
+# seconds while the tab is open. Rows are updated in place, like the Network list.
+function Update-CpuList {
+    $list = $script:cpuList
+    if (-not $list) { return }
+    $seen = @{}
+    $list.BeginUpdate()
+    try {
+        foreach ($a in @(Get-CpuApps)) {
+            $key = $a.Name.ToLowerInvariant()
+            $seen[$key] = $true
+            $item = $script:cpuRows[$key]
+            if (-not $item) {
+                $item = New-Object Windows.Forms.ListViewItem($a.Name)
+                for ($i = 1; $i -lt $script:CpuColumns.Count; $i++) { [void]$item.SubItems.Add('') }
+                $script:cpuRows[$key] = $item
+                if (Test-CpuRowMatch $item) { [void]$list.Items.Add($item) }
+            }
+            Set-Cell $item 1 (Format-Cpu $a.Cpu) ([double]$a.Cpu)
+            Set-Cell $item 2 (Format-Size $a.Memory) ([double]$a.Memory)
+            Set-Cell $item 3 ([string]$a.Count) ([double]$a.Count)
+            $pri = $a.Priority
+            if ($a.Calmed) { $pri += ' (calmed)' }
+            if ($a.Efficiency) { $pri += ', efficiency mode' }
+            Set-Cell $item 4 $pri $null
+            Set-Cell $item 5 $a.Cores $null
+
+            $rule = if ($a.RuleApp) { Find-CpuRule $a.RuleApp } else { Find-CpuRule $a.Name }
+            if ($rule) {
+                $text = Get-CpuRuleText $rule
+                if ($rule.App -ine $a.Name) { $text += " (via $($rule.App))" }
+                if ($a.Blocked) { $text += ': blocked' }
+                Set-Cell $item 6 $text $null
+                $when = if ($rule.Mode -eq 'Always') { 'Always' } elseif ($script:gameOn) { 'While gaming (on now)' } else { 'While gaming' }
+                Set-Cell $item 7 $when $null
+            } else {
+                Set-Cell $item 6 '' $null
+                Set-Cell $item 7 '' $null
+            }
+            $color = if ($a.Blocked) { [Drawing.Color]::DarkRed }
+                     elseif ($rule) { [Drawing.Color]::DarkOrange }
+                     elseif ($a.Name -ieq $script:cfg.PriorityApp) { [Drawing.Color]::ForestGreen }
+                     elseif ($a.Calmed) { [Drawing.Color]::FromArgb(0, 102, 204) }
+                     else { [Drawing.SystemColors]::WindowText }
+            if ($item.ForeColor -ne $color) { $item.ForeColor = $color }
+        }
+        foreach ($key in @($script:cpuRows.Keys)) {
+            if ($seen.ContainsKey($key)) { continue }
+            $old = $script:cpuRows[$key]
+            if ($old.ListView) { $list.Items.Remove($old) }
+            $script:cpuRows.Remove($key)
+        }
+        $list.Sort()
+    } finally { $list.EndUpdate() }
+    Update-CpuMatchCount
+}
+
+# The status line, the usage bar and the auto-balance line.
+function Update-CpuStatus {
+    if (-not $script:cpuStatus) { return }
+    $P = [ThrottleTray.Processor]
+    $on = @($script:cfg.CpuRules | Where-Object { $_.Mode -eq 'Always' -or $script:gameOn }).Count
+    $all = @($script:cfg.CpuRules).Count
+    if (-not $script:canEdit) {
+        $script:cpuStatus.Text = 'View only: start ThrottleTray Lite as administrator to change priorities.'
+        $script:cpuStatus.ForeColor = [Drawing.Color]::DarkRed
+    } elseif ($script:lassoOn) {
+        $script:cpuStatus.Text = 'Process Lasso is running too: auto-balance is paused, and its rules can undo these. Quit it to use this tab.'
+        $script:cpuStatus.ForeColor = [Drawing.Color]::DarkOrange
+    } else {
+        $rulesText = if ($all -eq 0) { 'No processor rules yet' } elseif ($on -eq $all) { "$all processor rule(s) on" } else { "$on of $all processor rule(s) on ($($all - $on) only while gaming)" }
+        $script:cpuStatus.Text = $rulesText + $(if ($script:cfg.AutoBalance) { ', auto-balance on' } else { ', auto-balance off' })
+        $script:cpuStatus.ForeColor = if ($on) { [Drawing.Color]::ForestGreen } else { [Drawing.Color]::DimGray }
+    }
+
+    $total = [double]$P::Total
+    $script:barCpu.Value = [int][math]::Min(1000, [math]::Round($total * 10))
+    $state = if ($total -ge 90) { 2 } elseif ($total -ge 70) { 3 } else { 1 }
+    if ($script:barCpu.IsHandleCreated -and $script:barCpu.Tag -ne $state) { [ThrottleTray.Ui]::SetBarState($script:barCpu, $state); $script:barCpu.Tag = $state }
+    $script:lblCpu.Text = '{0:0}% busy ({1} threads)' -f $total, [Environment]::ProcessorCount
+
+    $calmedNow = @($script:cpuRows.Values | Where-Object { $_.SubItems[4].Text -like '*(calmed)*' } | ForEach-Object { $_.Text })
+    $script:lblCalmed.Text = if ($script:lassoOn) { 'Auto-balance is paused while Process Lasso is running.' }
+        elseif (-not $script:cfg.AutoBalance) { 'Auto-balance is off.' }
+        else { "Calmed $($P::CalmedCount) time(s) since ThrottleTray Lite started. Calmed now: $(if ($calmedNow) { $calmedNow -join ', ' } else { 'none' })." }
+    $script:lblPlanNow.Text = "Power plan now: $((Get-PowerPlans | Where-Object Active | Select-Object -First 1).Name)"
+}
+
+# ---- power plans (powercfg is part of Windows)
+
+function Get-PowerPlans {
+    $now = [Environment]::TickCount
+    if ($script:plans -and ($now - $script:plansAt) -lt 5000) { return $script:plans }   # cached a few seconds
+    $script:plans = @(foreach ($line in @(powercfg.exe /list)) {
+        if ($line -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\s+\((.*)\)\s*(\*)?\s*$') {
+            [pscustomobject]@{ Guid = $Matches[1].ToLowerInvariant(); Name = $Matches[2]; Active = [bool]$Matches[3] }
+        }
+    })
+    $script:plansAt = $now
+    $script:plans
+}
+
+function Get-ActivePlan { [string](Get-PowerPlans | Where-Object Active | Select-Object -First 1).Guid }
+
+function Set-PowerPlan([string]$Guid) {
+    $script:plans = $null
+    if ($script:dryRun) { $script:planLog += , $Guid; return }
+    powercfg.exe /setactive $Guid | Out-Null
+}
+
+# While the game runs, switch to the chosen power plan; afterwards, back to the one before.
+function Update-GamePlan([bool]$GameOn) {
+    if (-not $script:canEdit -or $script:Snapshot) { return }
+    $want = if ($GameOn -and $script:cfg.GamePlan) { $script:cfg.GamePlan } else { '' }
+    $active = Get-ActivePlan
+    if ($want) {
+        if ($active -ne $want -and @(Get-PowerPlans | Where-Object Guid -eq $want).Count) {
+            if (-not $script:cfg.PlanBefore) { $script:cfg.PlanBefore = $active; Save-Config $script:cfg }
+            Set-PowerPlan $want
+        }
+    } elseif ($script:cfg.PlanBefore) {
+        if ($active -ne $script:cfg.PlanBefore) { Set-PowerPlan $script:cfg.PlanBefore }
+        $script:cfg.PlanBefore = ''
+        Save-Config $script:cfg
+    }
+}
+
+# ---- CPU cores choices: all, each group of cores that shares a cache, or your own pick
+
+function Initialize-CoreChoices {
+    $P = [ThrottleTray.Processor]
+    $all = $P::AllCores
+    $choices = @([pscustomobject]@{ Text = "Don't change"; Mask = [uint64]0 },
+                 [pscustomobject]@{ Text = "All cores ($($P::FormatCores($all)))"; Mask = [uint64]$all })
+    $groups = @($P::CacheGroups())
+    if ($groups.Count -gt 1) {
+        $biggest = ($groups | Measure-Object CacheBytes -Maximum).Maximum
+        $sameSize = @($groups | Where-Object CacheBytes -eq $biggest).Count -eq $groups.Count
+        foreach ($g in $groups) {
+            $text = 'Cores {0} ({1:0} MB cache)' -f $P::FormatCores($g.Mask), ($g.CacheBytes / 1MB)
+            if (-not $sameSize -and $g.CacheBytes -eq $biggest) { $text += ': best for most games' }
+            elseif (-not $sameSize) { $text += ': fastest clock speed' }
+            $choices += [pscustomobject]@{ Text = $text; Mask = [uint64]$g.Mask }
+        }
+    }
+    $choices += [pscustomobject]@{ Text = 'Choose cores...'; Mask = [uint64]::MaxValue }
+    $script:coreChoices = $choices
+    $box = $script:cmbCores
+    $box.Items.Clear()
+    foreach ($c in $choices) { [void]$box.Items.Add($c.Text) }
+    $script:coreIndex = 0
+    $box.SelectedIndex = 0
+}
+
+function Get-CoreMask { [uint64]$script:coreChoices[$script:cmbCores.SelectedIndex].Mask }
+
+# Selects the choice for a mask, adding "Cores 0-3, 8" just above "Choose cores..." when it isn't
+# one of the usual ones (replacing an earlier pick of your own).
+function Set-CoreChoice([uint64]$Mask) {
+    $choices = @($script:coreChoices | Where-Object { -not $_.Custom })
+    $i = -1
+    for ($k = 0; $k -lt $choices.Count - 1; $k++) { if ($choices[$k].Mask -eq $Mask) { $i = $k; break } }
+    if ($i -lt 0) {
+        $i = $choices.Count - 1
+        $custom = [pscustomobject]@{ Text = "Cores $([ThrottleTray.Processor]::FormatCores($Mask))"; Mask = $Mask; Custom = $true }
+        $choices = @($choices[0..($i - 1)]) + @($custom) + @($choices[-1])
+    }
+    $script:settingCores = $true
+    try {
+        if ((@($script:cmbCores.Items) -join '|') -ne (@($choices | ForEach-Object { $_.Text }) -join '|')) {
+            $script:cmbCores.Items.Clear()
+            foreach ($c in $choices) { [void]$script:cmbCores.Items.Add($c.Text) }
+        }
+        $script:coreChoices = $choices
+        $script:cmbCores.SelectedIndex = $i
+        $script:coreIndex = $i
+    } finally { $script:settingCores = $false }
+}
+
+# The cores box: picking "Choose cores..." opens the picker; Cancel goes back to the earlier choice.
+function Invoke-CoreChoice {
+    if ($script:settingCores) { return }
+    $box = $script:cmbCores
+    if ($box.SelectedIndex -ne $box.Items.Count - 1) { $script:coreIndex = $box.SelectedIndex; return }
+    $before = [uint64]$script:coreChoices[$script:coreIndex].Mask
+    $m = Show-CorePicker $before
+    if ($null -ne $m) { Set-CoreChoice ([uint64]$m) } else { Set-CoreChoice $before }
+}
+
+# A small window with a box per core. Returns the cores picked, or $null for Cancel.
+function Show-CorePicker([uint64]$Mask) {
+    $P = [ThrottleTray.Processor]
+    $all = [uint64]$P::AllCores
+    if ($Mask -eq 0) { $Mask = $all }
+    $n = [Environment]::ProcessorCount
+    $cols = 8
+    $dlg = New-Object Windows.Forms.Form
+    $dlg.Text = 'Choose CPU cores'; $dlg.FormBorderStyle = 'FixedDialog'; $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
+    $dlg.StartPosition = 'CenterParent'; $dlg.Font = $script:form.Font; $dlg.ShowInTaskbar = $false
+    $rows = [math]::Ceiling($n / $cols)
+    $dlg.ClientSize = New-Object Drawing.Size(($cols * 74 + 24), (96 + $rows * 26))
+    $lbl = New-Object Windows.Forms.Label
+    $lbl.Text = 'The app may only run on the cores you tick. Windows numbers them the way Task Manager does.'
+    $lbl.Location = New-Object Drawing.Point(12, 10); $lbl.Size = New-Object Drawing.Size(($cols * 74), 34)
+    $dlg.Controls.Add($lbl)
+    $boxes = @()
+    for ($i = 0; $i -lt $n -and $i -lt 64; $i++) {
+        $cb = New-Object Windows.Forms.CheckBox
+        $cb.Text = "CPU $i"; $cb.Checked = ($Mask -band ([uint64]1 -shl $i)) -ne 0
+        $cb.Location = New-Object Drawing.Point((12 + ($i % $cols) * 74), (48 + [math]::Floor($i / $cols) * 26))
+        $cb.Size = New-Object Drawing.Size(72, 24)
+        $dlg.Controls.Add($cb); $boxes += $cb
+    }
+    $y = 56 + $rows * 26
+    $ok = New-Object Windows.Forms.Button; $ok.Text = 'OK'; $ok.DialogResult = 'OK'
+    $ok.Location = New-Object Drawing.Point(($dlg.ClientSize.Width - 180), $y); $ok.Size = New-Object Drawing.Size(80, 28)
+    $cancel = New-Object Windows.Forms.Button; $cancel.Text = 'Cancel'; $cancel.DialogResult = 'Cancel'
+    $cancel.Location = New-Object Drawing.Point(($dlg.ClientSize.Width - 92), $y); $cancel.Size = New-Object Drawing.Size(80, 28)
+    $dlg.Controls.AddRange(@($ok, $cancel)); $dlg.AcceptButton = $ok; $dlg.CancelButton = $cancel
+    try {
+        if ($dlg.ShowDialog($script:form) -ne 'OK') { return $null }
+        $m = [uint64]0
+        for ($i = 0; $i -lt $boxes.Count; $i++) { if ($boxes[$i].Checked) { $m = $m -bor ([uint64]1 -shl $i) } }
+        if ($m -eq 0) { Show-Message 'Pick at least one core.'; return $null }
+        $m
+    } finally { $dlg.Dispose() }
+}
+
+# ---- rules
+
+function Get-SelectedCpuApps { @($script:cpuList.SelectedItems | ForEach-Object { $_.Text }) }
+
+function Update-CpuButtons {
+    $n = $script:cpuList.SelectedItems.Count
+    $script:btnCpuSet.Text = if ($n -gt 1) { "Set $n rules" } else { 'Set rule' }
+    $script:btnCpuRemove.Text = if ($n -gt 1) { "Remove $n rules" } else { 'Remove rule' }
+    $script:btnCpuEnd.Text = if ($n -gt 1) { "End $n tasks" } else { 'End task' }
+}
+
+function Save-CpuRules {
+    Save-Config $script:cfg
+    Push-CpuRules
+    Update-CpuList; Update-CpuStatus
+}
+
+# Gives every selected app the priority, cores and efficiency mode chosen below the list.
+function Set-CpuRules {
+    $apps = @(Get-SelectedCpuApps)
+    if ($apps.Count -eq 0) { Show-Message 'Select one or more apps in the list first. Ctrl+click or Shift+click selects several.'; return }
+    $pri = @($script:PriorityLabels.Keys)[$script:cmbPri.SelectedIndex]
+    $mask = Get-CoreMask
+    $cores = if ($mask -and $mask -ne [uint64]::MaxValue) { [ThrottleTray.Processor]::FormatCores($mask) } else { '' }
+    $eco = [bool]$script:chkEco.Checked
+    if (-not $pri -and -not $cores -and -not $eco) { Show-Message 'Choose a priority, CPU cores or efficiency mode first.'; return }
+    $skipped = @($apps | Where-Object { [ThrottleTray.Processor]::WindowsApps.ContainsKey($_) })
+    $apps = @($apps | Where-Object { $_ -notin $skipped })
+    $mode = if ($script:cmbCpuMode.SelectedIndex -eq 0) { 'Always' } else { 'Gaming' }
+    if ($apps.Count) {
+        $rules = @($script:cfg.CpuRules | Where-Object { $_.App -notin $apps })
+        foreach ($app in $apps) { $rules += New-CpuRule $app $pri $cores $eco $mode }
+        $script:cfg.CpuRules = $rules
+        Save-CpuRules
+    }
+    if ($skipped) { Show-Message "Skipped, because Windows needs them: $($skipped -join ', ')." }
+}
+
+function Remove-CpuRules([string[]]$Apps) {
+    if (-not $Apps) { return }
+    $script:cfg.CpuRules = @($script:cfg.CpuRules | Where-Object { $_.App -notin $Apps })
+    Save-CpuRules
+}
+
+# Brings Process Lasso's priority and CPU core rules over (from its settings file; Process Lasso
+# itself isn't changed). Apps that already have a rule here keep it.
+function Import-LassoRules {
+    if (-not (Test-Path -LiteralPath $script:LassoConfig)) { Show-Message "Process Lasso's settings weren't found on this PC."; return }
+    $lines = @(Get-Content -LiteralPath $script:LassoConfig)
+    $values = {
+        param([string]$Key)
+        $line = $lines | Where-Object { $_ -like "$Key=*" } | Select-Object -First 1
+        if ($line) { @($line.Substring($Key.Length + 1) -split ',' | ForEach-Object { $_.Trim() }) } else { @() }
+    }
+    $found = [ordered]@{}
+    $names = @{ idle = 'Idle'; belownormal = 'BelowNormal'; normal = 'Normal'; abovenormal = 'AboveNormal'; high = 'High'; realtime = 'High' }
+    $pri = & $values 'DefaultPriorities'
+    for ($i = 0; $i + 1 -lt $pri.Count; $i += 2) {
+        $p = $names[$pri[$i + 1].ToLowerInvariant()]
+        if (-not $pri[$i] -or -not $p) { continue }
+        if (-not $found.Contains($pri[$i])) { $found[$pri[$i]] = @{ Priority = ''; Cores = '' } }
+        $found[$pri[$i]].Priority = $p
+    }
+    $aff = & $values 'DefaultAffinitiesEx'
+    $allCores = 0
+    for ($i = 0; $i + 2 -lt $aff.Count; $i += 3) {
+        $mask = [ThrottleTray.Processor]::ParseCores($aff[$i + 2])
+        if (-not $aff[$i] -or $aff[$i + 1] -ne '0' -or -not $mask) { continue }
+        if (($mask -band [ThrottleTray.Processor]::AllCores) -eq [ThrottleTray.Processor]::AllCores) { $allCores++; continue }   # all cores: nothing to change
+        if (-not $found.Contains($aff[$i])) { $found[$aff[$i]] = @{ Priority = ''; Cores = '' } }
+        $found[$aff[$i]].Cores = [ThrottleTray.Processor]::FormatCores($mask)
+    }
+    $new = @(foreach ($app in $found.Keys) { if (-not (Find-CpuRule $app)) { New-CpuRule $app $found[$app].Priority $found[$app].Cores $false 'Always' } })
+    $have = $found.Count - $new.Count
+    if ($new.Count -eq 0) { Show-Message "Nothing new to import: Process Lasso has no priority or CPU core rules that aren't here already."; return }
+    $shown = @($new | Select-Object -First 12 | ForEach-Object { "$($_.App): $(Get-CpuRuleText $_)" })
+    if ($new.Count -gt 12) { $shown += "... and $($new.Count - 12) more" }
+    $text = "Import $($new.Count) rule(s) from Process Lasso?`n`n$($shown -join "`n")`n`n" +
+            "They apply every time those apps run. Rules with a backslash match folders, like every game in a Steam library."
+    if ($have) { $text += " $have app(s) already have a rule here and keep it." }
+    if ($allCores) { $text += " $allCores rule(s) that allow all cores are left out, as they change nothing." }
+    $text += "`n`nProcess Lasso itself isn't changed. Quit it afterwards, so the two don't both manage your apps."
+    if (-not (Show-Question $text)) { return }
+    $script:cfg.CpuRules = @($script:cfg.CpuRules) + $new
+    Save-CpuRules
+}
+
+# Every rule, including ones for apps that aren't running and folder patterns, to look over or remove.
+function Update-RulesView {
+    $lv = $script:rulesView
+    $lv.BeginUpdate()
+    try {
+        $lv.Items.Clear()
+        foreach ($r in @($script:cfg.CpuRules | Sort-Object App)) {
+            $it = New-Object Windows.Forms.ListViewItem($r.App)
+            [void]$it.SubItems.Add((Get-CpuRuleText $r))
+            [void]$it.SubItems.Add($(if ($r.Mode -eq 'Always') { 'Always' } else { 'While gaming' }))
+            [void]$lv.Items.Add($it)
+        }
+    } finally { $lv.EndUpdate() }
+}
+
+function Remove-RulesViewSelection {
+    $apps = @($script:rulesView.SelectedItems | ForEach-Object { $_.Text })
+    if ($apps) { Remove-CpuRules $apps; Update-RulesView }
+}
+
+function Show-CpuRules {
+    $dlg = New-Object Windows.Forms.Form
+    $dlg.Text = 'Processor rules'; $dlg.StartPosition = 'CenterParent'; $dlg.ShowInTaskbar = $false
+    $dlg.MinimizeBox = $false; $dlg.Font = $script:form.Font
+    $dlg.ClientSize = New-Object Drawing.Size(720, 420); $dlg.MinimumSize = New-Object Drawing.Size(560, 300)
+    $lv = New-Object Windows.Forms.ListView
+    $lv.View = 'Details'; $lv.FullRowSelect = $true; $lv.MultiSelect = $true; $lv.HideSelection = $false
+    $lv.Location = New-Object Drawing.Point(10, 10); $lv.Size = New-Object Drawing.Size(700, 356); $lv.Anchor = 'Top, Bottom, Left, Right'
+    [void]$lv.Columns.Add('App, or folder pattern', 300); [void]$lv.Columns.Add('Rule', 260); [void]$lv.Columns.Add('When', 120)
+    $dlg.Controls.Add($lv)
+    $script:rulesView = $lv
+    Update-RulesView
+
+    $buttons = @()
+    foreach ($b in @(@('Remove', 10, 'Bottom, Left'), @('Remove all rules', 146, 'Bottom, Left'), @('Close', 580, 'Bottom, Right'))) {
+        $btn = New-Object Windows.Forms.Button
+        $btn.Text = $b[0]; $btn.Size = New-Object Drawing.Size(130, 28); $btn.Location = New-Object Drawing.Point($b[1], 378); $btn.Anchor = $b[2]
+        $dlg.Controls.Add($btn); $buttons += $btn
+    }
+    $buttons[0].Enabled = $script:canEdit
+    $buttons[1].Enabled = $script:canEdit
+    $buttons[0].Add_Click({ Remove-RulesViewSelection })
+    $buttons[1].Add_Click({
+        if (@($script:cfg.CpuRules).Count -and (Show-Question 'Remove every processor rule? Running apps go back to how they were.')) {
+            $script:cfg.CpuRules = @(); Save-CpuRules; Update-RulesView
+        }
+    })
+    $buttons[2].DialogResult = 'Cancel'; $dlg.CancelButton = $buttons[2]
+    $lv.Add_KeyDown({ param($s, $e) if ($e.KeyCode -eq 'Delete' -and $script:canEdit) { Remove-RulesViewSelection } })
+    try { [void]$dlg.ShowDialog($script:form) } finally { $script:rulesView = $null; $dlg.Dispose() }
+}
+
+# A second launch asks this copy to show its window; the installer asks it to close.
+function Invoke-Signals {
+    if ($script:showSignal -and $script:showSignal.WaitOne(0)) { Show-MainWindow }
+    if ($script:exitSignal -and $script:exitSignal.WaitOne(0)) { $script:form.Close() }
+}
+
 function Show-App {
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
@@ -640,6 +1123,8 @@ function Show-App {
             return
         }
         $script:showSignal = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::AutoReset, 'Local\ThrottleTrayLite.Show')
+        # The installer sets this to close the app properly before an update or uninstall.
+        $script:exitSignal = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::AutoReset, 'Local\ThrottleTrayLite.Exit')
     }
 
     $script:cfg = Read-Config
@@ -654,8 +1139,8 @@ function Show-App {
 
     $form = New-Object Windows.Forms.Form
     $form.Text = 'ThrottleTray Lite'
-    $form.ClientSize = New-Object Drawing.Size(920, 708)
-    $form.MinimumSize = New-Object Drawing.Size(940, 592)
+    $form.ClientSize = New-Object Drawing.Size(928, 740)   # room for the tabs around the same layout as before
+    $form.MinimumSize = New-Object Drawing.Size(948, 624)
     $form.KeyPreview = $true   # for Ctrl+F
     $form.StartPosition = 'CenterScreen'
     $form.Font = New-Object Drawing.Font('Segoe UI', 9)
@@ -663,6 +1148,24 @@ function Show-App {
     $script:form = $form
     $tips = New-Object Windows.Forms.ToolTip
     $tips.AutoPopDelay = 15000
+
+    # Tabs first, at full size, so everything placed in them below starts at its real width.
+    # Pages keep the window's own background, so the Network tab looks the way it always has.
+    $tabs = New-Object Windows.Forms.TabControl
+    $tabs.Dock = 'Fill'
+    $form.Controls.Add($tabs)
+    $tabNet = New-Object Windows.Forms.TabPage('Network')
+    $tabCpu = New-Object Windows.Forms.TabPage('Processor')
+    # Until the window exists, pages stay at 200x100, which would squash what goes in them: give
+    # them their real size now (the tabs take 8 pixels across and 26 down).
+    $pageSize = New-Object Drawing.Size(($form.ClientSize.Width - 8), ($form.ClientSize.Height - 26))
+    foreach ($t in @($tabNet, $tabCpu)) {
+        $t.UseVisualStyleBackColor = $false; $t.BackColor = [Drawing.SystemColors]::Control
+        [void]$tabs.TabPages.Add($t)
+        $t.Size = $pageSize
+    }
+    $script:tabs = $tabs; $script:tabNet = $tabNet; $script:tabCpu = $tabCpu
+    $pageWidth = $pageSize.Width
 
     $status = New-Object Windows.Forms.Label
     $status.Dock = 'Top'; $status.Height = 36; $status.TextAlign = 'MiddleLeft'
@@ -673,12 +1176,12 @@ function Show-App {
     # --- "Your connection": live totals against your pool (your normal speed), and the upload budget.
     # Sized to the window before anything goes in it, so the anchored controls start in place.
     $poolPanel = New-Object Windows.Forms.Panel
-    $poolPanel.Size = New-Object Drawing.Size($form.ClientSize.Width, 140)
+    $poolPanel.Size = New-Object Drawing.Size($pageWidth, 140)
     $poolPanel.Padding = New-Object Windows.Forms.Padding(8, 0, 8, 6)
     $poolPanel.Dock = 'Top'
     $group = New-Object Windows.Forms.GroupBox
     $group.Text = 'Your connection'
-    $group.Size = New-Object Drawing.Size(($form.ClientSize.Width - 16), 134)
+    $group.Size = New-Object Drawing.Size(($pageWidth - 16), 134)
     $group.Dock = 'Fill'
     $poolPanel.Controls.Add($group)
     $poolPanel.PerformLayout()
@@ -743,7 +1246,7 @@ function Show-App {
 
     # --- Search box: shows only the apps whose name contains what you type.
     $searchPanel = New-Object Windows.Forms.Panel
-    $searchPanel.Size = New-Object Drawing.Size($form.ClientSize.Width, 32)
+    $searchPanel.Size = New-Object Drawing.Size($pageWidth, 32)
     $searchPanel.Dock = 'Top'
     $search = New-Object Windows.Forms.TextBox
     $search.Location = New-Object Drawing.Point(9, 3)
@@ -841,17 +1344,171 @@ function Show-App {
     $btnClear = New-Object Windows.Forms.Button; $btnClear.Text = 'Remove all limits'
     [void](Add-Control $btnClear 632 86 130 28)
 
+    # ================================================================ the Processor tab
+    # Same layout as the Network tab: status line, "Your processor", search box, list, and the
+    # controls for rules at the bottom.
+    $cpuStatus = New-Object Windows.Forms.Label
+    $cpuStatus.Dock = 'Top'; $cpuStatus.Height = 36; $cpuStatus.TextAlign = 'MiddleLeft'
+    $cpuStatus.Padding = New-Object Windows.Forms.Padding(10, 0, 10, 0)
+    $cpuStatus.Font = New-Object Drawing.Font('Segoe UI Semibold', 10)
+    $script:cpuStatus = $cpuStatus
+
+    $procPanel = New-Object Windows.Forms.Panel
+    $procPanel.Size = New-Object Drawing.Size($pageWidth, 140)
+    $procPanel.Padding = New-Object Windows.Forms.Padding(8, 0, 8, 6)
+    $procPanel.Dock = 'Top'
+    $script:cpuName = try { ([string](Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -ErrorAction Stop).ProcessorNameString).Trim() } catch { '' }
+    $group = New-Object Windows.Forms.GroupBox   # Add-ToGroup now adds to this one
+    $group.Text = if ($script:cpuName) { "Your processor: $($script:cpuName)" } else { 'Your processor' }
+    $group.Size = New-Object Drawing.Size(($pageWidth - 16), 134)
+    $group.Dock = 'Fill'
+    $procPanel.Controls.Add($group)
+    $procPanel.PerformLayout()
+    $right = $group.Width - 300
+
+    [void](Add-ToGroup (New-Label 'Usage') 12 24 72 22)
+    $bar = New-Object Windows.Forms.ProgressBar; $bar.Maximum = 1000; $bar.Style = 'Continuous'
+    $bar.Add_HandleCreated($reapplyColour)
+    $script:barCpu = Add-ToGroup $bar 86 27 250 16
+    $script:lblCpu = Add-ToGroup (New-Label '') 346 24 ($right - 356) 22 'Top, Left, Right'
+    $chk = New-Object Windows.Forms.CheckBox; $chk.Text = 'Auto-balance: calm busy background apps'
+    $chk.Checked = [bool]$script:cfg.AutoBalance
+    $script:chkBalance = Add-ToGroup $chk 12 50 ($right - 22) 24 'Top, Left, Right'
+    $lbl = New-Label ("Over {0}% busy, a background app using {1}% or more of the processor drops to Below normal until it calms down. Never your game or the window you're using." -f [ThrottleTray.Processor]::BusyTotal, [ThrottleTray.Processor]::BusyApp) 'TopLeft'
+    $lbl.ForeColor = [Drawing.Color]::DimGray; $lbl.AutoEllipsis = $false
+    [void](Add-ToGroup $lbl 30 74 ($right - 40) 32 'Top, Left, Right')
+    $script:lblCalmed = Add-ToGroup (New-Label '') 30 104 ($right - 40) 22 'Top, Left, Right'
+
+    $lbl = New-Label 'While your game runs'; $lbl.Font = New-Object Drawing.Font('Segoe UI Semibold', 9)
+    [void](Add-ToGroup $lbl $right 20 290 22 'Top, Right')
+    $chk = New-Object Windows.Forms.CheckBox; $chk.Text = 'Switch the power plan to:'
+    $script:chkPlan = Add-ToGroup $chk $right 46 290 24 'Top, Right'
+    $cmbPlan = New-Object Windows.Forms.ComboBox; $cmbPlan.DropDownStyle = 'DropDownList'
+    $script:cmbPlan = Add-ToGroup $cmbPlan ($right + 18) 72 272 24 'Top, Right'
+    $lbl = New-Label ''; $lbl.ForeColor = [Drawing.Color]::DimGray
+    $script:lblPlanNow = Add-ToGroup $lbl $right 100 290 22 'Top, Right'
+    $script:settingPlan = $true
+    $script:planList = @(Get-PowerPlans)
+    foreach ($plan in $script:planList) { [void]$cmbPlan.Items.Add($plan.Name) }
+    $pick = $script:cfg.GamePlan
+    if (-not $pick) { $pick = ($script:planList | Where-Object { $_.Name -match 'Ultimate' } | Select-Object -First 1).Guid }
+    if (-not $pick) { $pick = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c' }   # Windows' High performance plan
+    for ($i = 0; $i -lt $script:planList.Count; $i++) { if ($script:planList[$i].Guid -eq $pick) { $cmbPlan.SelectedIndex = $i } }
+    if ($cmbPlan.SelectedIndex -lt 0 -and $cmbPlan.Items.Count) { $cmbPlan.SelectedIndex = 0 }
+    $script:chkPlan.Checked = [bool]$script:cfg.GamePlan
+    $cmbPlan.Enabled = $script:chkPlan.Checked
+    $script:settingPlan = $false
+    $tips.SetToolTip($script:chkBalance, 'Like Process Lasso''s ProBalance: keeps the PC responsive when something in the background hogs the processor. Apps go back to Normal on their own.')
+    $tips.SetToolTip($script:chkPlan, 'Switches to this power plan when your priority game starts, and back to the plan you had when it closes.')
+
+    $cpuSearchPanel = New-Object Windows.Forms.Panel
+    $cpuSearchPanel.Size = New-Object Drawing.Size($pageWidth, 32)
+    $cpuSearchPanel.Dock = 'Top'
+    $cpuSearch = New-Object Windows.Forms.TextBox
+    $cpuSearch.Location = New-Object Drawing.Point(9, 3)
+    $cpuSearch.Size = New-Object Drawing.Size(300, 24)
+    [ThrottleTray.Ui]::SetCue($cpuSearch, 'Search apps (Ctrl+F)')
+    $tips.SetToolTip($cpuSearch, 'Type part of an app''s name to show only the apps that match. Esc clears it.')
+    $cpuSearchPanel.Controls.Add($cpuSearch)
+    $script:cpuSearch = $cpuSearch
+    $lblCpuMatches = New-Object Windows.Forms.Label
+    $lblCpuMatches.Location = New-Object Drawing.Point(320, 3)
+    $lblCpuMatches.Size = New-Object Drawing.Size(420, 23)
+    $lblCpuMatches.TextAlign = 'MiddleLeft'
+    $lblCpuMatches.ForeColor = [Drawing.Color]::DimGray
+    $cpuSearchPanel.Controls.Add($lblCpuMatches)
+    $script:lblCpuMatches = $lblCpuMatches
+
+    $cpuList = New-Object Windows.Forms.ListView
+    $cpuList.View = 'Details'; $cpuList.FullRowSelect = $true; $cpuList.MultiSelect = $true
+    $cpuList.HideSelection = $false; $cpuList.Dock = 'Fill'
+    $widths = 180, 54, 68, 64, 128, 70, 196, 130
+    for ($i = 0; $i -lt $script:CpuColumns.Count; $i++) {
+        $col = $cpuList.Columns.Add($script:CpuColumns[$i], $widths[$i])
+        if ($i -in 1, 2, 3) { $col.TextAlign = 'Right' }
+    }
+    [ThrottleTray.Ui]::DoubleBuffer($cpuList)
+    $script:cpuSorter = New-Object ThrottleTray.ListSorter
+    $script:cpuSorter.Column = 1; $script:cpuSorter.Descending = $true   # busiest first
+    $cpuList.ListViewItemSorter = $script:cpuSorter
+    $script:cpuList = $cpuList
+    Update-CpuSortArrows
+
+    $cpuPanel = New-Object Windows.Forms.Panel
+    $cpuPanel.Dock = 'Bottom'; $cpuPanel.Height = 168
+    function Add-CpuControl($Ctl, $X, $Y, $W, $H) {
+        $Ctl.Location = New-Object Drawing.Point($X, $Y)
+        $Ctl.Size = New-Object Drawing.Size($W, $H)
+        $cpuPanel.Controls.Add($Ctl)
+        $Ctl
+    }
+    $lbl = New-Object Windows.Forms.Label; $lbl.Text = 'Priority:'; $lbl.TextAlign = 'MiddleLeft'
+    [void](Add-CpuControl $lbl 10 10 70 26)
+    $cmbPri = New-Object Windows.Forms.ComboBox; $cmbPri.DropDownStyle = 'DropDownList'
+    foreach ($v in $script:PriorityLabels.Values) { [void]$cmbPri.Items.Add($v) }
+    $cmbPri.SelectedIndex = 0
+    $script:cmbPri = Add-CpuControl $cmbPri 80 11 140 24
+    $lbl = New-Object Windows.Forms.Label; $lbl.Text = 'CPU cores:'; $lbl.TextAlign = 'MiddleLeft'
+    [void](Add-CpuControl $lbl 232 10 72 26)
+    $cmbCores = New-Object Windows.Forms.ComboBox; $cmbCores.DropDownStyle = 'DropDownList'; $cmbCores.DropDownWidth = 380
+    $script:cmbCores = Add-CpuControl $cmbCores 304 11 300 24
+    Initialize-CoreChoices
+    $chkEco = New-Object Windows.Forms.CheckBox; $chkEco.Text = 'Efficiency mode'
+    $script:chkEco = Add-CpuControl $chkEco 618 10 150 26
+    $tips.SetToolTip($chkEco, 'Like Task Manager''s efficiency mode: Windows runs the app slowly and power-efficiently, leaving the processor to everything else.')
+    $tips.SetToolTip($cmbCores, 'Which cores the app may run on. Pinning a game to the cores with the most cache often helps on chips that have two kinds.')
+
+    $lbl = New-Object Windows.Forms.Label; $lbl.Text = 'Apply:'; $lbl.TextAlign = 'MiddleLeft'
+    [void](Add-CpuControl $lbl 10 46 70 26)
+    $cmbCpuMode = New-Object Windows.Forms.ComboBox; $cmbCpuMode.DropDownStyle = 'DropDownList'
+    [void]$cmbCpuMode.Items.Add('Always'); [void]$cmbCpuMode.Items.Add('Only while gaming'); $cmbCpuMode.SelectedIndex = 0
+    $script:cmbCpuMode = Add-CpuControl $cmbCpuMode 80 48 140 24
+    $btn = New-Object Windows.Forms.Button; $btn.Text = 'Set rule'
+    $script:btnCpuSet = Add-CpuControl $btn 232 45 100 28
+    $btn = New-Object Windows.Forms.Button; $btn.Text = 'Remove rule'
+    $script:btnCpuRemove = Add-CpuControl $btn 338 45 116 28
+    $btn = New-Object Windows.Forms.Button; $btn.Text = 'All rules...'
+    $script:btnCpuRules = Add-CpuControl $btn 460 45 104 28
+    $tips.SetToolTip($btn, 'Every processor rule, including ones for apps that aren''t running, to look over or remove.')
+    $btn = New-Object Windows.Forms.Button; $btn.Text = 'End task'
+    $script:btnCpuEnd = Add-CpuControl $btn 778 45 110 28
+    $tips.SetToolTip($btn, 'Closes the selected apps right away, like Task Manager. You can also right-click an app or press Delete.')
+
+    $note = New-Object Windows.Forms.Label
+    $note.ForeColor = [Drawing.Color]::DimGray
+    $note.Text = "Select an app (Ctrl+click or Shift+click for several), choose a priority, CPU cores or efficiency mode, and click Set rule. " +
+                 "Rules apply every time the app starts, and are undone when you remove them. 'Only while gaming' rules apply while your game runs. " +
+                 "Keep ThrottleTray Lite running for rules and auto-balance: minimizing sends it to the tray. Anti-cheat may block changes to some games. Click a column to sort."
+    [void](Add-CpuControl $note 10 84 610 78)
+    $btn = New-Object Windows.Forms.Button; $btn.Text = 'Import from Process Lasso'
+    $script:btnImport = Add-CpuControl $btn 632 86 180 28
+    $btn.Visible = Test-Path -LiteralPath $script:LassoConfig
+    $tips.SetToolTip($btn, 'Copies Process Lasso''s priority and CPU core rules here. Process Lasso itself isn''t changed.')
+
+    $menuCpu = New-Object Windows.Forms.ContextMenuStrip
+    $script:miCpuEnd = $menuCpu.Items.Add('End task', $null, { Stop-SelectedApps })
+    $menuCpu.Add_Opening({ param($s, $e) $e.Cancel = ($script:cpuList.SelectedItems.Count -eq 0); $script:miCpuEnd.Text = $script:btnCpuEnd.Text })
+    $cpuList.ContextMenuStrip = $menuCpu
+
     # Docking order: the panel at the bottom, then the status line, the connection section and the
     # search box at the top, and the list fills the rest.
-    $form.Controls.Add($list)
-    $form.Controls.Add($searchPanel)
-    $form.Controls.Add($poolPanel)
-    $form.Controls.Add($status)
-    $form.Controls.Add($panel)
+    $tabNet.Controls.Add($list)
+    $tabNet.Controls.Add($searchPanel)
+    $tabNet.Controls.Add($poolPanel)
+    $tabNet.Controls.Add($status)
+    $tabNet.Controls.Add($panel)
     $list.BringToFront()
+    $tabCpu.Controls.Add($cpuList)
+    $tabCpu.Controls.Add($cpuSearchPanel)
+    $tabCpu.Controls.Add($procPanel)
+    $tabCpu.Controls.Add($cpuStatus)
+    $tabCpu.Controls.Add($cpuPanel)
+    $cpuList.BringToFront()
 
     if (-not $script:canEdit) {
-        foreach ($c in @($num, $cmb, $btnSet, $btnRemove, $btnClear, $cmbGame, $chkTag, $script:numPoolDown, $script:numPoolUp, $script:btnTest)) { $c.Enabled = $false }
+        foreach ($c in @($num, $cmb, $btnSet, $btnRemove, $btnClear, $cmbGame, $chkTag, $script:numPoolDown, $script:numPoolUp, $script:btnTest,
+                         $cmbPri, $cmbCores, $chkEco, $cmbCpuMode, $script:btnCpuSet, $script:btnCpuRemove, $script:btnImport,
+                         $script:chkBalance, $script:chkPlan, $cmbPlan)) { $c.Enabled = $false }
     }
 
     # --- events
@@ -880,15 +1537,19 @@ function Show-App {
             }
         }
     })
-    # Ctrl+F jumps to the search box from anywhere in the window.
+    # Ctrl+F jumps to the search box of the tab that's open, from anywhere in the window.
     $form.Add_KeyDown({
         param($s, $e)
-        if ($e.Control -and $e.KeyCode -eq 'F') { $e.SuppressKeyPress = $true; $script:search.Focus() | Out-Null; $script:search.SelectAll() }
+        if ($e.Control -and $e.KeyCode -eq 'F') {
+            $e.SuppressKeyPress = $true
+            $box = if ($script:tabs.SelectedTab -eq $script:tabCpu) { $script:cpuSearch } else { $script:search }
+            $box.Focus() | Out-Null; $box.SelectAll()
+        }
     })
 
     # Ctrl+A selects every app shown, like in File Explorer. Delete ends the selected apps, like
-    # in Task Manager (it asks first).
-    $list.Add_KeyDown({
+    # in Task Manager (it asks first). Both lists work the same way.
+    $listKeys = {
         param($s, $e)
         if ($e.Control -and $e.KeyCode -eq 'A') {
             $e.SuppressKeyPress = $true
@@ -898,7 +1559,69 @@ function Show-App {
             $e.SuppressKeyPress = $true
             Stop-SelectedApps
         }
+    }
+    $list.Add_KeyDown($listKeys)
+    $cpuList.Add_KeyDown($listKeys)
+
+    # ---- Processor tab events
+    $cpuList.Add_ColumnClick({
+        param($s, $e)
+        if ($script:cpuSorter.Column -eq $e.Column) { $script:cpuSorter.Descending = -not $script:cpuSorter.Descending }
+        else { $script:cpuSorter.Column = $e.Column; $script:cpuSorter.Descending = ($e.Column -in 1, 2, 3) }   # numbers: biggest first
+        Update-CpuSortArrows
+        $script:cpuList.Sort()
     })
+    $cpuList.Add_DoubleClick({ $script:cmbPri.Focus() | Out-Null })
+    # Show the rule of the app you clicked last, and how many apps the buttons will change.
+    $cpuList.Add_SelectedIndexChanged({
+        Update-CpuButtons
+        if ($script:cpuList.SelectedItems.Count -eq 0) { return }
+        $item = $script:cpuList.FocusedItem
+        if (-not ($item -and $item.Selected)) { $item = $script:cpuList.SelectedItems[0] }
+        $rule = Find-CpuRule $item.Text
+        if ($rule) {
+            $script:cmbPri.SelectedIndex = [array]::IndexOf(@($script:PriorityLabels.Keys), [string]$rule.Priority)
+            Set-CoreChoice $(if ($rule.Cores) { [ThrottleTray.Processor]::ParseCores($rule.Cores) } else { [uint64]0 })
+            $script:chkEco.Checked = [bool]$rule.Efficiency
+            $script:cmbCpuMode.SelectedIndex = $(if ($rule.Mode -eq 'Always') { 0 } else { 1 })
+        }
+    })
+    $script:cpuSearch.Add_TextChanged({ Update-CpuFilter })
+    $script:cpuSearch.Add_KeyDown({
+        param($s, $e)
+        if ($e.KeyCode -eq 'Escape') { $e.SuppressKeyPress = $true; $s.Clear() }
+        elseif (($e.KeyCode -eq 'Down' -or $e.KeyCode -eq 'Return') -and $script:cpuList.Items.Count -gt 0) {
+            $e.SuppressKeyPress = $true
+            $script:cpuList.Focus() | Out-Null
+            if ($script:cpuList.SelectedItems.Count -eq 0) {
+                $first = $script:cpuList.Items[0]
+                $first.Selected = $true; $first.Focused = $true
+            }
+        }
+    })
+    $script:cmbCores.Add_SelectedIndexChanged({ Invoke-CoreChoice })
+    $script:btnCpuSet.Add_Click({ Set-CpuRules })
+    $script:btnCpuRemove.Add_Click({ Remove-CpuRules @(Get-SelectedCpuApps) })
+    $script:btnCpuRules.Add_Click({ Show-CpuRules })
+    $script:btnCpuEnd.Add_Click({ Stop-SelectedApps })
+    $script:btnImport.Add_Click({ Import-LassoRules })
+    $script:chkBalance.Add_CheckedChanged({
+        $script:cfg.AutoBalance = $script:chkBalance.Checked
+        Save-Config $script:cfg
+        Push-CpuRules; Update-CpuStatus
+    })
+    $savePlan = {
+        if ($script:settingPlan) { return }
+        $script:cmbPlan.Enabled = $script:chkPlan.Checked
+        $i = $script:cmbPlan.SelectedIndex
+        $script:cfg.GamePlan = if ($script:chkPlan.Checked -and $i -ge 0) { $script:planList[$i].Guid } else { '' }
+        Save-Config $script:cfg
+        Update-GamePlan $script:gameOn
+        Update-CpuStatus
+    }
+    $script:chkPlan.Add_CheckedChanged($savePlan)
+    $script:cmbPlan.Add_SelectedIndexChanged($savePlan)
+    $tabs.Add_SelectedIndexChanged({ if ($script:tabs.SelectedTab -eq $script:tabCpu) { Update-CpuList; Update-CpuStatus } })
 
     $savePool = {
         if ($script:settingPool) { return }
@@ -1021,6 +1744,8 @@ function Show-App {
         if ($now -ne $script:gameOn) {
             $script:gameOn = $now
             Invoke-Sync; Update-List; Update-Status
+            Push-CpuRules; Update-GamePlan $now
+            if ($script:form.Visible -and $script:tabs.SelectedTab -eq $script:tabCpu) { Update-CpuList; Update-CpuStatus }
         }
         $script:tick++
         if ($script:tick % 5 -eq 0) { Update-List }
@@ -1033,19 +1758,49 @@ function Show-App {
     $speedTimer.Add_Tick({ if ($script:form.Visible) { Update-Speeds } else { Update-TrayText } })
     $script:speedTimer = $speedTimer
 
-    # Closing the window turns off the gaming-only limits; 'Always' limits stay.
+    # Every second: processor use, rules for apps that just started, and auto-balance; also while
+    # the window is in the tray. The Processor list itself updates every 2 s while it's on screen.
+    # Every 10 s: whether Process Lasso is running (auto-balance pauses while it is).
+    $script:cpuTick = 0
+    $cpuTimer = New-Object Windows.Forms.Timer
+    $cpuTimer.Interval = 1000
+    $cpuTimer.Add_Tick({
+        try { [ThrottleTray.Processor]::Tick() } catch { }
+        $script:cpuTick++
+        if ($script:cpuTick % 10 -eq 0) {
+            $lasso = Test-LassoRunning
+            if ($lasso -ne $script:lassoOn) { $script:lassoOn = $lasso; Push-CpuRules }
+        }
+        if ($script:cpuTick % 2 -eq 0 -and $script:form.Visible -and $script:tabs.SelectedTab -eq $script:tabCpu) { Update-CpuList; Update-CpuStatus }
+    })
+    $script:cpuTimer = $cpuTimer
+
+    # Closing the window turns off the gaming-only limits and rules, puts calmed apps back and
+    # the power plan back; 'Always' limits stay, and 'Always' rules stay on the apps they changed.
     $form.Add_FormClosing({
         $script:timer.Stop()
         $script:speedTimer.Stop()
+        $script:cpuTimer.Stop()
         [ThrottleTray.NetMonitor]::Stop()
         if ($script:canEdit) {
+            # Quick ones first: the installer gives the app 10 seconds to close.
+            try { Push-CpuRules $false; [ThrottleTray.Processor]::RestoreCalmed() } catch { }
+            try { Update-GamePlan $false } catch { }
             try { Sync-Policies $script:cfg $false -DryRun:$script:dryRun | Out-Null } catch { }
         }
     })
 
+    # The Processor tab's engine: it changes apps only with admin rights, and never in a test.
+    [ThrottleTray.Processor]::Act = $script:canEdit -and -not $script:dryRun -and -not $script:Snapshot
+    $script:lassoOn = Test-LassoRunning
+    try { [ThrottleTray.Processor]::Tick() } catch { }
+    Push-CpuRules
+    Update-GamePlan $script:gameOn   # also puts the plan back if the app was closed mid-game last time
+
     Invoke-Sync
     Update-List
     Update-Status
+    Update-CpuStatus
 
     if ($script:Snapshot) {
         # Picture of the window, drawn off-screen: no focus stealing, nothing on the taskbar.
@@ -1076,10 +1831,10 @@ function Show-App {
 
     $form.Add_Resize({ if ($script:form.WindowState -eq [Windows.Forms.FormWindowState]::Minimized) { $script:form.Hide() } })
 
-    # A second launch signals this copy to show its window.
+    # A second launch signals this copy to show its window; the installer signals it to close.
     $sig = New-Object Windows.Forms.Timer
     $sig.Interval = 400
-    $sig.Add_Tick({ if ($script:showSignal -and $script:showSignal.WaitOne(0)) { Show-MainWindow } })
+    $sig.Add_Tick({ Invoke-Signals })
     $script:sigTimer = $sig
 
     $script:appContext = New-Object Windows.Forms.ApplicationContext
@@ -1092,6 +1847,7 @@ function Show-App {
 
     $timer.Start()
     $speedTimer.Start()
+    $cpuTimer.Start()
     $sig.Start()
     $tray.Visible = $true
     if (-not $script:Minimized) { $form.Show() }

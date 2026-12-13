@@ -1,4 +1,5 @@
-// ThrottleTray Lite helpers: live per-app network speeds, the speed test, and small UI helpers.
+// ThrottleTray Lite helpers: live per-app network speeds, the speed test, the Processor tab's
+// engine (processor use, priority and core rules, auto-balance), and small UI helpers.
 // Compiled into ThrottleTrayLite.exe by build.ps1. ThrottleTrayLite.ps1 loads this file with
 // Add-Type instead when it runs on its own (C# 5, so it builds with the compiler in Windows).
 
@@ -11,6 +12,8 @@ using System.IO;
 using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -553,6 +556,624 @@ namespace ThrottleTray
             if (mbps < 0.01 && firstError != null)
                 throw new Exception((download ? "Download" : "Upload") + " test failed: " + firstError.Message);
             return mbps;
+        }
+    }
+
+    // A Processor tab rule for one app: its priority class (0 = leave it), the CPU cores it may
+    // use (0 = leave them), and efficiency mode.
+    public sealed class ProcRule
+    {
+        public string App;
+        public int Priority;
+        public ulong Cores;
+        public bool Efficiency;
+
+        public ProcRule() { }
+        public ProcRule(string app, int priority, ulong cores, bool efficiency)
+        {
+            App = app; Priority = priority; Cores = cores; Efficiency = efficiency;
+        }
+
+        internal string Sig { get { return Priority + "/" + Cores + "/" + Efficiency; } }
+    }
+
+    // One app in the Processor tab: all of its processes together.
+    public sealed class AppUse
+    {
+        public string Name;
+        public double Cpu;          // % of the whole processor
+        public long Memory;         // private working set, bytes (Task Manager's Memory column)
+        public int Count;           // processes
+        public string Priority = "";
+        public string Cores = "";
+        public bool Efficiency;
+        public int Calmed;          // processes auto-balance has lowered right now
+        public bool Blocked;        // Windows (or anti-cheat) refused a rule
+        public bool Ruled;          // a rule is applied to it right now
+        public string RuleApp;      // the rule that matches it (an exe name or a pattern), if any
+    }
+
+    // A group of cores that share one L3 cache. On chips like the Ryzen 7950X3D one group has the
+    // big "3D V-Cache" (good for games) and the other the higher clock speeds.
+    public sealed class CoreGroup
+    {
+        public ulong Mask;
+        public long CacheBytes;
+    }
+
+    // The Processor tab: processor use per app (read the way Task Manager reads it), per-app rules
+    // for priority, CPU cores and efficiency mode, and auto-balance, which lowers a busy background
+    // app to Below normal while the processor is overloaded and puts it back once things calm
+    // down. Changes go through Windows' documented process functions, the ones Task Manager uses.
+    // Everything here runs on the window's thread, once a second (Tick).
+    public static class Processor
+    {
+        [DllImport("ntdll.dll")]
+        static extern int NtQuerySystemInformation(int infoClass, IntPtr buffer, int length, out int returned);
+        [DllImport("kernel32.dll")]
+        static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern IntPtr OpenProcess(int access, bool inherit, int pid);
+        [DllImport("kernel32.dll")]
+        static extern bool CloseHandle(IntPtr handle);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool SetPriorityClass(IntPtr process, int priorityClass);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern int GetPriorityClass(IntPtr process);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetProcessAffinityMask(IntPtr process, out UIntPtr processMask, out UIntPtr systemMask);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool SetProcessAffinityMask(IntPtr process, UIntPtr mask);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool SetProcessInformation(IntPtr process, int infoClass, ref PowerThrottling info, int size);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetProcessInformation(IntPtr process, int infoClass, ref PowerThrottling info, int size);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetLogicalProcessorInformationEx(int relationship, IntPtr buffer, ref int length);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool QueryFullProcessImageName(IntPtr process, int flags, StringBuilder name, ref int size);
+        [DllImport("kernel32.dll")]
+        static extern IntPtr GetCurrentProcess();
+        [DllImport("user32.dll")]
+        static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")]
+        static extern int GetWindowThreadProcessId(IntPtr window, out int pid);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct PowerThrottling { public uint Version, ControlMask, StateMask; }
+
+        const int QueryLimited = 0x1000, SetInformation = 0x0200;
+        public const int Idle = 0x40, BelowNormal = 0x4000, Normal = 0x20, AboveNormal = 0x8000, High = 0x80;
+
+        sealed class Proc
+        {
+            public int Id;
+            public long Created;
+            public string Name, Key;
+            public long Time;           // processor time used so far, 100 ns units
+            public bool HasRate;
+            public double Now, Avg;     // % of the whole processor: last second, and smoothed
+            public long Memory;
+            public int Base;            // base priority: 4 low, 6 below normal, 8 normal, 10 above normal, 13 high
+            public bool Seen;
+            public int Busy;            // seconds in a row it's been busy while the processor was overloaded
+            public bool Calmed, NoCalm;
+            public DateTime CalmedAt;
+            public ProcRule Applied;    // the rule applied to it, if any
+            public ProcRule Match;      // the rule that matches it (worked out once per set of rules)
+            public int MatchVersion = -1;
+            public string Path;         // full path, read only when a rule needs it
+            public bool Blocked;
+            public bool Saved;
+            public int OrigClass;
+            public ulong OrigMask;
+            public DateTime Enforced;
+        }
+
+        // Settings, set by the window.
+        public static bool Act;                 // allowed to change processes (admin, and not a test)
+        public static bool Balance = true;      // auto-balance on
+        public static double BusyTotal = 70;    // the processor counts as overloaded at this % ...
+        public static double BusyApp = 8;       // ... and an app as busy at this share of it ...
+        public static int BusySeconds = 2;      // ... for this many seconds in a row
+        public static double QuietApp = 3;      // an app is quiet again below this share
+        public static int MinCalmSeconds = 5;   // calmed apps stay calmed at least this long
+        public static string Game = "";         // the priority game (lower case): never calmed
+        public static Dictionary<string, bool> Only;   // tests: only these apps (lower case) are ever changed
+
+        // Apps rules and auto-balance never touch: Windows needs them.
+        public static readonly Dictionary<string, bool> WindowsApps = Set("system", "registry", "secure system",
+            "memory compression", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe",
+            "lsaiso.exe", "svchost.exe", "dwm.exe", "fontdrvhost.exe", "msmpeng.exe", "spoolsv.exe", "sihost.exe",
+            "ctfmon.exe", "audiodg.exe");
+        // ... and ones auto-balance leaves alone, because slowing them makes the PC feel slow.
+        public static readonly Dictionary<string, bool> NoBalance = Set("explorer.exe", "searchhost.exe",
+            "startmenuexperiencehost.exe", "shellexperiencehost.exe", "textinputhost.exe", "taskmgr.exe",
+            "applicationframehost.exe", "runtimebroker.exe");
+
+        public static double Total;             // processor use over the last second, %
+        public static int CalmedCount;          // times auto-balance has calmed an app
+        public static readonly List<string> Log = new List<string>();   // recent changes, newest last
+
+        static readonly Dictionary<int, Proc> procs = new Dictionary<int, Proc>();
+        static Dictionary<string, ProcRule> rules = new Dictionary<string, ProcRule>(StringComparer.OrdinalIgnoreCase);
+        static List<KeyValuePair<Regex, ProcRule>> patterns = new List<KeyValuePair<Regex, ProcRule>>();
+        static int rulesVersion;
+        static IntPtr buf = IntPtr.Zero;
+        static int bufLen = 1 << 20;
+        static DateTime last = DateTime.MinValue;
+        static long lastIdle, lastBusy;
+        static readonly int selfId = Process.GetCurrentProcess().Id;
+        static ulong systemMask;
+
+        static Dictionary<string, bool> Set(params string[] names)
+        {
+            Dictionary<string, bool> d = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            foreach (string n in names) d[n] = true;
+            return d;
+        }
+
+        // The cores Windows lets processes use: all of them, up to 64.
+        public static ulong AllCores
+        {
+            get
+            {
+                if (systemMask == 0)
+                {
+                    UIntPtr p, s;
+                    systemMask = GetProcessAffinityMask(GetCurrentProcess(), out p, out s) ? (ulong)s : 0;
+                }
+                return systemMask;
+            }
+        }
+
+        public static void Tick()
+        {
+            DateTime now = DateTime.UtcNow;
+            Sample(now);
+            string fg = ForegroundApp();
+            ApplyRules(now);
+            if (Balance && Act) BalanceApps(now, fg); else RestoreCalmed();
+        }
+
+        // Re-reads the process list without acting on it (after End task, say).
+        public static void Refresh() { Sample(DateTime.UtcNow); }
+
+        static void Sample(DateTime now)
+        {
+            int returned;
+            while (true)
+            {
+                if (buf == IntPtr.Zero) buf = Marshal.AllocHGlobal(bufLen);
+                int status = NtQuerySystemInformation(5 /* SystemProcessInformation */, buf, bufLen, out returned);
+                if (status == unchecked((int)0xC0000004) /* buffer too small */)
+                {
+                    Marshal.FreeHGlobal(buf); buf = IntPtr.Zero;
+                    bufLen = Math.Max(bufLen * 2, returned + 65536);
+                    continue;
+                }
+                if (status != 0) throw new Win32Exception("Couldn't read the process list (0x" + status.ToString("X8") + ").");
+                break;
+            }
+
+            bool x64 = IntPtr.Size == 8;
+            int offNameBuf = x64 ? 64 : 60, offBase = x64 ? 72 : 64, offPid = x64 ? 80 : 68;
+            double secs = last == DateTime.MinValue ? 0 : (now - last).TotalSeconds;
+            last = now;
+            int cpus = Environment.ProcessorCount;
+            foreach (Proc p in procs.Values) p.Seen = false;
+
+            long offset = 0;
+            while (true)
+            {
+                IntPtr e = new IntPtr(buf.ToInt64() + offset);
+                int next = Marshal.ReadInt32(e, 0);
+                int pid = (int)Marshal.ReadIntPtr(e, offPid).ToInt64();
+                if (pid != 0)   // 0 is the Idle "process"
+                {
+                    long created = Marshal.ReadInt64(e, 32);
+                    long time = Marshal.ReadInt64(e, 40) + Marshal.ReadInt64(e, 48);
+                    Proc p;
+                    if (!procs.TryGetValue(pid, out p) || p.Created != created)
+                    {
+                        int nameLen = (ushort)Marshal.ReadInt16(e, 56);
+                        IntPtr namePtr = Marshal.ReadIntPtr(e, offNameBuf);
+                        string name = namePtr == IntPtr.Zero ? "" : Marshal.PtrToStringUni(namePtr, nameLen / 2);
+                        p = new Proc { Id = pid, Created = created, Name = name, Key = name.ToLowerInvariant(), Time = time };
+                        procs[pid] = p;   // replaces an older process that had the same ID
+                    }
+                    else if (secs > 0)
+                    {
+                        p.Now = Math.Max(0, (time - p.Time) / 1e7 / secs / cpus * 100);
+                        p.Avg = p.HasRate ? (p.Avg + p.Now) / 2 : p.Now;
+                        p.HasRate = true;
+                        p.Time = time;
+                    }
+                    p.Memory = Marshal.ReadInt64(e, 8);
+                    p.Base = Marshal.ReadInt32(e, offBase);
+                    p.Seen = true;
+                }
+                if (next == 0) break;
+                offset += next;
+            }
+            List<int> gone = new List<int>();
+            foreach (Proc p in procs.Values) if (!p.Seen) gone.Add(p.Id);
+            foreach (int id in gone) procs.Remove(id);
+
+            long idle, kernel, user;
+            if (GetSystemTimes(out idle, out kernel, out user))
+            {
+                long busy = kernel + user;   // kernel time includes idle time
+                long dBusy = busy - lastBusy, dIdle = idle - lastIdle;
+                if (lastBusy != 0 && dBusy > 0) Total = Math.Max(0, Math.Min(100, (dBusy - dIdle) * 100.0 / dBusy));
+                lastBusy = busy; lastIdle = idle;
+            }
+        }
+
+        static string ForegroundApp()
+        {
+            int pid;
+            GetWindowThreadProcessId(GetForegroundWindow(), out pid);
+            Proc p;
+            return procs.TryGetValue(pid, out p) ? p.Key : "";
+        }
+
+        static bool MayChange(Proc p)
+        {
+            return Act && p.Id != selfId && p.Id > 4 && !WindowsApps.ContainsKey(p.Key) && (Only == null || Only.ContainsKey(p.Key));
+        }
+
+        // ---- rules
+
+        // The rules that apply right now (the window leaves out "only while gaming" rules while the
+        // game isn't running). Processes whose rule went away or changed get their old settings back.
+        // A rule's App is an exe name ("chrome.exe"), a name pattern ("*chrome*"), or a pattern for
+        // the full path when it has a backslash ("*\steamapps\common\*": every Steam game).
+        public static void SetRules(ProcRule[] list)
+        {
+            Dictionary<string, ProcRule> next = new Dictionary<string, ProcRule>(StringComparer.OrdinalIgnoreCase);
+            List<KeyValuePair<Regex, ProcRule>> pats = new List<KeyValuePair<Regex, ProcRule>>();
+            if (list != null)
+            {
+                foreach (ProcRule r in list)
+                {
+                    if (r == null || string.IsNullOrEmpty(r.App)) continue;
+                    if (r.App.IndexOfAny(new char[] { '*', '?', '\\' }) < 0) { next[r.App] = r; continue; }
+                    string rx = "^" + Regex.Escape(r.App).Replace("\\*", ".*").Replace("\\?", ".") + "$";
+                    pats.Add(new KeyValuePair<Regex, ProcRule>(new Regex(rx, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant), r));
+                }
+            }
+            rules = next;
+            patterns = pats;
+            rulesVersion++;
+            foreach (Proc p in procs.Values)
+            {
+                if (p.Applied == null) continue;
+                ProcRule r = RuleFor(p);
+                if (r != null && r.App == p.Applied.App && r.Sig == p.Applied.Sig) continue;
+                if (!p.Blocked) Undo(p);
+                p.Applied = null; p.Blocked = false;
+            }
+            ApplyRules(DateTime.UtcNow);
+        }
+
+        // The rule for a process: by its exe name first, then the first pattern that matches.
+        static ProcRule RuleFor(Proc p)
+        {
+            if (p.MatchVersion == rulesVersion) return p.Match;
+            ProcRule r;
+            if (!rules.TryGetValue(p.Key, out r))
+            {
+                r = null;
+                foreach (KeyValuePair<Regex, ProcRule> kv in patterns)
+                {
+                    string target = kv.Value.App.IndexOf('\\') >= 0 ? PathOf(p) : p.Name;
+                    if (target != null && kv.Key.IsMatch(target)) { r = kv.Value; break; }
+                }
+            }
+            p.Match = r;
+            p.MatchVersion = rulesVersion;
+            return r;
+        }
+
+        static string PathOf(Proc p)
+        {
+            if (p.Path == null)
+            {
+                p.Path = "";
+                IntPtr h = OpenProcess(QueryLimited, false, p.Id);
+                if (h != IntPtr.Zero)
+                {
+                    try
+                    {
+                        StringBuilder sb = new StringBuilder(1024);
+                        int n = sb.Capacity;
+                        if (QueryFullProcessImageName(h, 0, sb, ref n)) p.Path = sb.ToString();
+                    }
+                    finally { CloseHandle(h); }
+                }
+            }
+            return p.Path.Length > 0 ? p.Path : null;
+        }
+
+        static void ApplyRules(DateTime now)
+        {
+            foreach (Proc p in procs.Values)
+            {
+                ProcRule r = RuleFor(p);
+                if (r == null || !MayChange(p)) continue;
+                if (p.Applied == null)
+                {
+                    p.Calmed = false;
+                    p.Blocked = !Apply(p, r);
+                    p.Applied = r;
+                    if (!p.Blocked && r.Priority != 0) p.Base = BaseOf(r.Priority);   // the list shows it at once
+                    p.Enforced = now;
+                    if (p.Blocked) Note("Couldn't apply the rule to " + p.Name + ": Windows refused (an anti-cheat can do this)");
+                }
+                else if (!p.Blocked && r.Priority != 0 && ClassOf(p.Base) != r.Priority && (now - p.Enforced).TotalSeconds >= 5)
+                {
+                    // The app changed its own priority back: set it again (at most every 5 seconds).
+                    p.Enforced = now;
+                    if (Change(p.Id, r.Priority)) p.Base = BaseOf(r.Priority);
+                }
+            }
+        }
+
+        static bool Apply(Proc p, ProcRule r)
+        {
+            IntPtr h = OpenProcess(SetInformation | QueryLimited, false, p.Id);
+            if (h == IntPtr.Zero) return false;
+            try
+            {
+                if (!p.Saved)
+                {
+                    p.OrigClass = GetPriorityClass(h);
+                    UIntPtr pm, sm;
+                    p.OrigMask = GetProcessAffinityMask(h, out pm, out sm) ? (ulong)pm : 0;
+                    p.Saved = true;
+                }
+                bool ok = true;
+                if (r.Priority != 0) ok &= SetPriorityClass(h, r.Priority);
+                ulong mask = r.Cores & AllCores;
+                if (mask != 0) ok &= SetProcessAffinityMask(h, new UIntPtr(mask));
+                if (r.Efficiency) ok &= SetEfficiency(h, true);
+                return ok;
+            }
+            finally { CloseHandle(h); }
+        }
+
+        static void Undo(Proc p)
+        {
+            ProcRule r = p.Applied;
+            if (r == null || !Act) return;
+            IntPtr h = OpenProcess(SetInformation | QueryLimited, false, p.Id);
+            if (h == IntPtr.Zero) return;
+            try
+            {
+                int back = p.OrigClass != 0 ? p.OrigClass : Normal;
+                if (r.Priority != 0 && SetPriorityClass(h, back)) p.Base = BaseOf(back);
+                if ((r.Cores & AllCores) != 0) SetProcessAffinityMask(h, new UIntPtr(p.OrigMask != 0 ? p.OrigMask : AllCores));
+                if (r.Efficiency) SetEfficiency(h, false);
+            }
+            finally { CloseHandle(h); }
+        }
+
+        // Efficiency mode, as in Task Manager: Windows runs the app slowly and power-efficiently.
+        // Off hands the choice back to Windows.
+        static bool SetEfficiency(IntPtr h, bool on)
+        {
+            PowerThrottling s = new PowerThrottling { Version = 1, ControlMask = on ? 1u : 0u, StateMask = on ? 1u : 0u };
+            return SetProcessInformation(h, 4 /* ProcessPowerThrottling */, ref s, Marshal.SizeOf(s));
+        }
+
+        static bool Change(int pid, int priorityClass)
+        {
+            IntPtr h = OpenProcess(SetInformation | QueryLimited, false, pid);
+            if (h == IntPtr.Zero) return false;
+            try { return SetPriorityClass(h, priorityClass); } finally { CloseHandle(h); }
+        }
+
+        public static int BaseOf(int priorityClass)
+        {
+            switch (priorityClass)
+            {
+                case Idle: return 4;
+                case BelowNormal: return 6;
+                case AboveNormal: return 10;
+                case High: return 13;
+                case 0x100: return 24;
+                default: return 8;
+            }
+        }
+
+        // The priority class a base priority belongs to. Windows can nudge a process's base a step
+        // (a service at 9 is still Normal), so this goes by range, the way Task Manager shows it.
+        public static int ClassOf(int basePriority)
+        {
+            if (basePriority <= 4) return Idle;
+            if (basePriority <= 6) return BelowNormal;
+            if (basePriority <= 9) return Normal;
+            if (basePriority <= 12) return AboveNormal;
+            if (basePriority <= 15) return High;
+            return 0x100;
+        }
+
+        public static string PriorityName(int basePriority)
+        {
+            switch (ClassOf(basePriority))
+            {
+                case Idle: return "Low";
+                case BelowNormal: return "Below normal";
+                case Normal: return "Normal";
+                case AboveNormal: return "Above normal";
+                case High: return "High";
+                default: return "Realtime";
+            }
+        }
+
+        // ---- auto-balance
+
+        static void BalanceApps(DateTime now, string fg)
+        {
+            foreach (Proc p in procs.Values)
+            {
+                if (p.Calmed)
+                {
+                    if (ClassOf(p.Base) != BelowNormal) { p.Calmed = false; continue; }   // something else changed it since: leave it be
+                    bool quiet = p.Now < QuietApp || Total < BusyTotal - 20 || p.Key == fg || p.Key == Game || RuleFor(p) != null;
+                    if (quiet && (now - p.CalmedAt).TotalSeconds >= MinCalmSeconds)
+                    {
+                        if (Change(p.Id, Normal)) p.Base = 8;
+                        p.Calmed = false;
+                        Note("Put " + p.Name + " back to Normal");
+                    }
+                    continue;
+                }
+                bool candidate = ClassOf(p.Base) == Normal && !p.NoCalm && p.Key != fg && p.Key != Game && RuleFor(p) == null
+                                 && !NoBalance.ContainsKey(p.Key) && MayChange(p);
+                p.Busy = candidate && Total >= BusyTotal && p.Now >= BusyApp ? p.Busy + 1 : 0;
+                if (p.Busy < BusySeconds) continue;
+                p.Busy = 0;
+                if (Change(p.Id, BelowNormal))
+                {
+                    p.Calmed = true; p.CalmedAt = now; CalmedCount++; p.Base = 6;
+                    Note(string.Format("Calmed {0} to Below normal: it used {1:0}% of the processor while it was {2:0}% busy", p.Name, p.Now, Total));
+                }
+                else p.NoCalm = true;   // Windows won't let us: don't keep trying
+            }
+        }
+
+        // Puts every app auto-balance calmed back to Normal.
+        public static void RestoreCalmed()
+        {
+            foreach (Proc p in procs.Values)
+            {
+                if (!p.Calmed) continue;
+                if (ClassOf(p.Base) == BelowNormal && Act && Change(p.Id, Normal)) p.Base = 8;
+                p.Calmed = false;
+            }
+        }
+
+        static void Note(string text)
+        {
+            Log.Add(DateTime.Now.ToString("T") + "  " + text);
+            if (Log.Count > 200) Log.RemoveAt(0);
+        }
+
+        // ---- for the list
+
+        // Every app, with its processes added up. With details, the CPU cores and efficiency mode
+        // are read too (the priority game only when it has a rule: no need to open it otherwise).
+        public static List<AppUse> Apps(bool details)
+        {
+            Dictionary<string, AppUse> apps = new Dictionary<string, AppUse>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, ulong> masks = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
+            foreach (Proc p in procs.Values)
+            {
+                if (p.Id <= 0 || p.Name.Length == 0) continue;
+                AppUse a;
+                if (!apps.TryGetValue(p.Key, out a))
+                {
+                    a = new AppUse { Name = p.Name, Priority = PriorityName(p.Base) };
+                    apps[p.Key] = a;
+                }
+                a.Cpu += p.Avg;
+                a.Memory += p.Memory;
+                a.Count++;
+                if (a.Priority != PriorityName(p.Base)) a.Priority = "Mixed";
+                if (p.Calmed) a.Calmed++;
+                if (p.Applied != null) { a.Ruled = true; if (p.Blocked) a.Blocked = true; }
+                ProcRule match = RuleFor(p);
+                if (match != null) a.RuleApp = match.App;
+
+                if (!details || (p.Key == Game && p.Applied == null)) continue;
+                IntPtr h = OpenProcess(QueryLimited, false, p.Id);
+                if (h == IntPtr.Zero) continue;
+                try
+                {
+                    UIntPtr pm, sm;
+                    if (GetProcessAffinityMask(h, out pm, out sm))
+                    {
+                        ulong m = (ulong)pm, seen;
+                        if (!masks.TryGetValue(p.Key, out seen)) masks[p.Key] = m;
+                        else if (seen != m) masks[p.Key] = ulong.MaxValue;   // mixed
+                    }
+                    PowerThrottling s = new PowerThrottling { Version = 1 };
+                    if (GetProcessInformation(h, 4, ref s, Marshal.SizeOf(s)) && (s.ControlMask & 1) != 0 && (s.StateMask & 1) != 0) a.Efficiency = true;
+                }
+                finally { CloseHandle(h); }
+            }
+            foreach (KeyValuePair<string, ulong> kv in masks)
+            {
+                apps[kv.Key].Cores = kv.Value == ulong.MaxValue ? "Mixed" : (kv.Value & AllCores) == AllCores ? "All" : FormatCores(kv.Value);
+            }
+            return new List<AppUse>(apps.Values);
+        }
+
+        // ---- cores
+
+        // "0-15, 20" -> a mask with those cores. 0 if the text has no valid cores.
+        public static ulong ParseCores(string text)
+        {
+            ulong mask = 0;
+            if (string.IsNullOrEmpty(text)) return 0;
+            foreach (string part in text.Split(','))
+            {
+                string t = part.Trim();
+                if (t.Length == 0) continue;
+                string[] ends = t.Split('-');
+                int a, b;
+                if (!int.TryParse(ends[0].Trim(), out a)) return 0;
+                b = a;
+                if (ends.Length == 2 && !int.TryParse(ends[1].Trim(), out b)) return 0;
+                if (ends.Length > 2 || a < 0 || b > 63 || b < a) return 0;
+                for (int i = a; i <= b; i++) mask |= 1UL << i;
+            }
+            return mask;
+        }
+
+        public static string FormatCores(ulong mask)
+        {
+            List<string> parts = new List<string>();
+            int i = 0;
+            while (i < 64)
+            {
+                if ((mask & (1UL << i)) == 0) { i++; continue; }
+                int start = i;
+                while (i < 64 && (mask & (1UL << i)) != 0) i++;
+                parts.Add(i - 1 == start ? start.ToString() : start + "-" + (i - 1));
+            }
+            return string.Join(", ", parts.ToArray());
+        }
+
+        // Groups of cores that share an L3 cache (Windows numbers them the way Task Manager does).
+        public static List<CoreGroup> CacheGroups()
+        {
+            List<CoreGroup> groups = new List<CoreGroup>();
+            int len = 0;
+            GetLogicalProcessorInformationEx(2 /* RelationCache */, IntPtr.Zero, ref len);
+            if (len <= 0) return groups;
+            IntPtr mem = Marshal.AllocHGlobal(len);
+            try
+            {
+                if (!GetLogicalProcessorInformationEx(2, mem, ref len)) return groups;
+                int offset = 0;
+                while (offset < len)
+                {
+                    IntPtr e = new IntPtr(mem.ToInt64() + offset);
+                    int size = Marshal.ReadInt32(e, 4);
+                    byte level = Marshal.ReadByte(e, 8);
+                    long cache = (uint)Marshal.ReadInt32(e, 12);
+                    ulong mask = (ulong)Marshal.ReadIntPtr(e, 40).ToInt64();
+                    short group = Marshal.ReadInt16(e, 40 + IntPtr.Size);
+                    if (level == 3 && group == 0 && mask != 0) groups.Add(new CoreGroup { Mask = mask, CacheBytes = cache });
+                    if (size <= 0) break;
+                    offset += size;
+                }
+            }
+            finally { Marshal.FreeHGlobal(mem); }
+            return groups;
         }
     }
 
