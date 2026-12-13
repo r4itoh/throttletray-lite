@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-12-13
+
+### Fixed
+
+- **Exit** in the tray menu now quits the app even if you haven't opened its window since it
+  started at sign-in. Before, it only threw the hidden window away: the app kept running in the
+  tray, and its gaming limits and rules stayed on.
+- Updating or uninstalling now closes the running app properly. The 1.4.1 fix wasn't enough: an
+  app started at sign-in ignored the installer's request for the same reason as Exit, so the
+  installer still ended it after 10 seconds. Now it quits within a second.
+
 ## [1.4.1] - 2026-12-13
 
 ### Fixed
@@ -118,7 +129,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `ThrottleTrayLite-Setup.exe` installer: Start menu entry, optional start with Windows, and
   uninstall from Settings > Apps.
 
-[Unreleased]: https://github.com/r4itoh/throttletray-lite/compare/v1.4.1...HEAD
+[Unreleased]: https://github.com/r4itoh/throttletray-lite/compare/v1.4.2...HEAD
+[1.4.2]: https://github.com/r4itoh/throttletray-lite/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/r4itoh/throttletray-lite/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/r4itoh/throttletray-lite/compare/v1.3.2...v1.4.0
 [1.3.2]: https://github.com/r4itoh/throttletray-lite/compare/v1.3.1...v1.3.2

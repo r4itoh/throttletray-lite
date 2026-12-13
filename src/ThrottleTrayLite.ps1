@@ -1103,12 +1103,21 @@ function Show-CpuRules {
     try { [void]$dlg.ShowDialog($script:form) } finally { $script:rulesView = $null; $dlg.Dispose() }
 }
 
+# Quits the app the normal way, so FormClosing turns gaming limits and rules off.
+function Close-App {
+    # Started in the tray, the window may never have been created, and Close() on it then only
+    # throws it away: no FormClosing, no FormClosed, and the app keeps running in the tray.
+    # Creating it first (it stays hidden) makes Close() go through them.
+    if (-not $script:form.IsHandleCreated) { [void]$script:form.Handle }
+    $script:form.Close()
+}
+
 # A second launch asks this copy to show its window; the installer asks it to close.
 function Invoke-Signals {
     if ($script:showSignal -and $script:showSignal.WaitOne(0)) { Show-MainWindow }
     if ($script:exitSignal -and $script:exitSignal.WaitOne(0)) {
         $script:closingForSetup = $true   # see FormClosing
-        $script:form.Close()
+        Close-App
     }
 }
 
@@ -1830,7 +1839,7 @@ function Show-App {
     $tray.Icon = if (Test-Path -LiteralPath $script:IconPath) { New-Object Drawing.Icon($script:IconPath, [Windows.Forms.SystemInformation]::SmallIconSize) } else { [Drawing.SystemIcons]::Application }
     $menu = New-Object Windows.Forms.ContextMenuStrip
     [void]$menu.Items.Add('Open ThrottleTray Lite', $null, { Show-MainWindow })
-    [void]$menu.Items.Add('Exit', $null, { $script:form.Close() })
+    [void]$menu.Items.Add('Exit', $null, { Close-App })
     $tray.ContextMenuStrip = $menu
     $tray.Add_MouseClick({ param($s, $e) if ($e.Button -eq [Windows.Forms.MouseButtons]::Left) { Show-MainWindow } })
     $script:tray = $tray
