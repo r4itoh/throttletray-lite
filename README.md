@@ -20,7 +20,7 @@ Chrome and Spotify are selected to get the same limit.*
 ## Download
 
 **[Download ThrottleTrayLite-Setup.exe](https://github.com/r4itoh/throttletray-lite/releases/latest/download/ThrottleTrayLite-Setup.exe)**
-(Windows 10 or 11, about 250 KB). All versions are on the [Releases](https://github.com/r4itoh/throttletray-lite/releases) page.
+(Windows 10 or 11, about 270 KB). All versions are on the [Releases](https://github.com/r4itoh/throttletray-lite/releases) page.
 
 1. Run the file and click **Yes** when Windows asks for administrator rights.
 2. Click **Install**.
