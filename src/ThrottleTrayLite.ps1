@@ -355,14 +355,33 @@ function Update-MatchCount {
 }
 
 # Full refresh: which apps are listed, their connections and limits. Runs every 15 seconds.
+# The apps running right now, spelled the way the list spells them ("Discord.exe").
+function Get-RunningApps {
+    $set = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in [Diagnostics.Process]::GetProcesses()) { [void]$set.Add($p.ProcessName + '.exe'); $p.Dispose() }
+    , $set
+}
+
+function Remove-Row([string]$Key) {
+    $old = $script:rows[$Key]
+    if ($old.ListView) { $script:list.Items.Remove($old) }   # rows hidden by the search aren't in the list
+    $script:rows.Remove($Key)
+}
+
+# Apps with a limit, and the priority game: listed while they run, even with no connections.
+function Get-WatchedApps { @(@($script:cfg.Rules) | ForEach-Object { $_.App }) + @($script:cfg.PriorityApp) | Where-Object { $_ } }
+
 function Update-List {
     $script:pidNames = @{}   # process IDs get reused, so look names up afresh
+    $running = Get-RunningApps
     $want = @{}
     foreach ($a in @(Get-NetworkApps)) { $want[$a.App.ToLowerInvariant()] = $a }
-    $extra = @(@($script:cfg.Rules) | ForEach-Object { $_.App }) + @($script:cfg.PriorityApp)
+    $extra = @(Get-WatchedApps)
     foreach ($r in @((Get-AppRates).Values)) { $extra += $r[2] }
     foreach ($app in $extra) {
-        if ($app -and -not $want.ContainsKey($app.ToLowerInvariant())) {
+        # Closed apps leave the list, however they were closed (Task Manager included). Their
+        # limits stay, and they're listed again when they start.
+        if ($running.Contains($app) -and -not $want.ContainsKey($app.ToLowerInvariant())) {
             $want[$app.ToLowerInvariant()] = [pscustomobject]@{ App = $app; TCP = $null; UDP = $null }
         }
     }
@@ -371,11 +390,7 @@ function Update-List {
     $list.BeginUpdate()
     try {
         foreach ($key in @($script:rows.Keys)) {
-            if (-not $want.ContainsKey($key)) {
-                $old = $script:rows[$key]
-                if ($old.ListView) { $list.Items.Remove($old) }   # rows hidden by the search aren't in the list
-                $script:rows.Remove($key)
-            }
+            if (-not $want.ContainsKey($key)) { Remove-Row $key }
         }
         foreach ($key in $want.Keys) {
             $row = $want[$key]
@@ -388,14 +403,23 @@ function Update-List {
     if ($script:cmbGame -and -not $script:cmbGame.ContainsFocus -and -not $script:cmbGame.DroppedDown) { Update-GameChoices }
 }
 
-# Live speeds in the list and the connection section. Runs every 2 seconds.
+# Live speeds in the list and the connection section, and apps starting or closing. Runs every
+# 2 seconds, so a closed app leaves the list within about 2 seconds.
 function Update-Speeds {
     $rates = Get-AppRates
+    $running = Get-RunningApps
     $list = $script:list
     $list.BeginUpdate()
     try {
+        foreach ($key in @($script:rows.Keys)) {
+            if (-not $running.Contains($script:rows[$key].Text)) { Remove-Row $key }
+        }
+        foreach ($app in @(Get-WatchedApps)) {
+            if ($running.Contains($app) -and -not $script:rows.ContainsKey($app.ToLowerInvariant())) { Update-Row (Add-Row $app) $app $null $null }
+        }
         foreach ($key in $rates.Keys) {
-            if (-not $script:rows.ContainsKey($key)) { Update-Row (Add-Row $rates[$key][2]) $rates[$key][2] $null $null }
+            $app = $rates[$key][2]
+            if ($running.Contains($app) -and -not $script:rows.ContainsKey($key)) { Update-Row (Add-Row $app) $app $null $null }
         }
         foreach ($key in $script:rows.Keys) {
             $item = $script:rows[$key]
@@ -939,13 +963,9 @@ function Show-App {
     # Sets the same limit on every selected app. The priority game itself is never limited.
     $btnSet.Add_Click({
         $apps = @(Get-SelectedApps)
-        if ($apps.Count -eq 0) {
-            [Windows.Forms.MessageBox]::Show('Select one or more apps in the list first. Ctrl+click or Shift+click selects several.', 'ThrottleTray Lite') | Out-Null; return
-        }
+        if ($apps.Count -eq 0) { Show-Message 'Select one or more apps in the list first. Ctrl+click or Shift+click selects several.'; return }
         $apps = @($apps | Where-Object { $_ -ine $script:cfg.PriorityApp })
-        if ($apps.Count -eq 0) {
-            [Windows.Forms.MessageBox]::Show("That's your priority game. Limit the other apps instead.", 'ThrottleTray Lite') | Out-Null; return
-        }
+        if ($apps.Count -eq 0) { Show-Message "That's your priority game. Limit the other apps instead."; return }
         $mode = if ($script:cmb.SelectedIndex -eq 0) { 'Always' } else { 'Gaming' }
         $rules = @($script:cfg.Rules | Where-Object { $_.App -notin $apps })
         foreach ($app in $apps) { $rules += New-Rule $app ([double]$script:num.Value) $mode }

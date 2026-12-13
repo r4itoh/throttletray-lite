@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-12-13
+
+### Fixed
+
+- Closed apps no longer stay in the app list. Before, an app with a limit stayed listed after it
+  closed (for example with Task Manager's End task), and other apps stayed for up to 15 seconds.
+  Now a closed app leaves the list within about 2 seconds. Its limit is kept, and it's listed again
+  when it starts.
+
+### Changed
+
+- Sharper README screenshot, without the black edges.
+
 ## [1.3.1] - 2026-12-13
 
 ### Added
@@ -69,7 +82,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `ThrottleTrayLite-Setup.exe` installer: Start menu entry, optional start with Windows, and
   uninstall from Settings > Apps.
 
-[Unreleased]: https://github.com/r4itoh/throttletray-lite/compare/v1.3.1...HEAD
+[Unreleased]: https://github.com/r4itoh/throttletray-lite/compare/v1.3.2...HEAD
+[1.3.2]: https://github.com/r4itoh/throttletray-lite/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/r4itoh/throttletray-lite/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/r4itoh/throttletray-lite/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/r4itoh/throttletray-lite/compare/v1.1.0...v1.2.0

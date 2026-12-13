@@ -44,6 +44,10 @@ The list shows every app that has a network connection open right now, with its 
 **Upload** speed. Click a column header to sort by it; for example, click **Upload** to find what's
 using your upload.
 
+Apps you've limited are listed while they run, even when they're quiet. When an app closes, however
+it was closed (Task Manager included), it leaves the list within about 2 seconds. Its limit is kept
+and it's back in the list the next time it starts.
+
 To find an app quickly, type part of its name in the search box above the list (or press Ctrl+F).
 Only the apps that match are shown. Esc clears the search.
 
