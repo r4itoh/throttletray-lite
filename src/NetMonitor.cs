@@ -999,6 +999,21 @@ namespace ThrottleTray
         }
         static readonly string DefenderFolder = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), @"Microsoft\Windows Defender\");
 
+        // The program path of a running app, by name ("Discord.exe"), for the Network tab's icons.
+        // Null if it isn't running (as of the last Tick) or Windows won't say.
+        public static string PathOfApp(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return null;
+            string key = name.ToLowerInvariant();
+            foreach (Proc p in procs.Values)
+            {
+                if (p.Key != key || p.Id <= 0) continue;
+                string image = ImageOf(p);
+                if (image != null) return image;
+            }
+            return null;
+        }
+
         // Processes with a window open on the desktop, the way Task Manager's "Apps" counts them:
         // visible, top-level, with a title, and not hidden by Windows (cloaked) or the desktop itself.
         public static Dictionary<int, bool> WindowedProcesses()

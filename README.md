@@ -45,8 +45,8 @@ Speeds are averages over the last 10 seconds. They need administrator rights, li
 
 ### The app list
 
-The list shows every app that has a network connection open right now, with its **Download** and
-**Upload** speed. Click a column header to sort by it; for example, click **Upload** to find what's
+The list shows every app that has a network connection open right now, with its icon and its
+**Download** and **Upload** speed. Click a column header to sort by it; for example, click **Upload** to find what's
 using your upload.
 
 Apps you've limited are listed while they run, even when they're quiet. When an app closes, however
@@ -167,8 +167,9 @@ settings and every limit it set.
 - The Processor tab reads every process's processor time once a second with the same Windows call
   Task Manager uses, and makes changes with Windows' documented process functions
   (`SetPriorityClass`, `SetProcessAffinityMask` and `SetProcessInformation` for efficiency mode).
-  Power plans are switched with Windows' own `powercfg`. Each app's program path, for its icon and
-  group, is asked from Windows without opening the app, so games with anti-cheat aren't touched.
+  Power plans are switched with Windows' own `powercfg`. Each app's program path, for its icon (on
+  both tabs) and its group, is asked from Windows without opening the app, so games with anti-cheat
+  aren't touched.
   The code is in the `Processor` class of [src/NetMonitor.cs](src/NetMonitor.cs).
 - Settings, including your pool and processor rules, are saved in
   `%ProgramData%\ThrottleTray Lite\settings.json`.

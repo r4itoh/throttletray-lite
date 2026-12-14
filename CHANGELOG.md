@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-13
+
+### Changed
+
+- The Network tab's list shows each app's icon too, like the Processor tab. Both tabs share the
+  icons, read from each app's program file without opening the app. A program that starts while
+  ThrottleTray Lite is open gets its icon within a couple of seconds.
+
 ## [1.5.0] - 2026-12-13
 
 ### Added
@@ -143,7 +151,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `ThrottleTrayLite-Setup.exe` installer: Start menu entry, optional start with Windows, and
   uninstall from Settings > Apps.
 
-[Unreleased]: https://github.com/r4itoh/throttletray-lite/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/r4itoh/throttletray-lite/compare/v1.5.1...HEAD
+[1.5.1]: https://github.com/r4itoh/throttletray-lite/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/r4itoh/throttletray-lite/compare/v1.4.2...v1.5.0
 [1.4.2]: https://github.com/r4itoh/throttletray-lite/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/r4itoh/throttletray-lite/compare/v1.4.0...v1.4.1

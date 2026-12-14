@@ -332,6 +332,7 @@ function Set-Cell($Item, [int]$Column, [string]$Text, $Value) {
 }
 
 function Update-Row($Item, [string]$App, $Tcp, $Udp) {
+    Set-RowIcon $Item $App
     if ($null -eq $Tcp) { Set-Cell $Item 3 '-' $null } else { Set-Cell $Item 3 ([string]$Tcp) ([double]$Tcp) }
     if ($null -eq $Udp) { Set-Cell $Item 4 '-' $null } else { Set-Cell $Item 4 ([string]$Udp) ([double]$Udp) }
     $rule = Find-Rule $App
@@ -460,6 +461,7 @@ function Update-Speeds {
         }
         foreach ($key in $script:rows.Keys) {
             $item = $script:rows[$key]
+            if ($item.ImageKey -eq '*') { Set-RowIcon $item $item.Text }   # its path may be known by now
             $r = $rates[$key]
             $down = if ($r) { [double]$r[0] } else { 0.0 }
             $up = if ($r) { [double]$r[1] } else { 0.0 }
@@ -726,16 +728,27 @@ function Update-CpuFilter {
     Update-CpuMatchCount
 }
 
-# The icon of a program file, kept in the list's image list (apps from the same file share it).
-# Windows' plain program icon when there's no path.
-function Get-CpuIconKey([string]$Path) {
+# The icon of a program file, kept in the image list both tabs' lists share (apps from the same
+# file share it). Windows' plain program icon when there's no path.
+function Get-AppIconKey([string]$Path) {
     $key = if ($Path) { $Path.ToLowerInvariant() } else { '*' }
-    if (-not $script:cpuIcons.Images.ContainsKey($key)) {
+    if (-not $script:appIcons.Images.ContainsKey($key)) {
         $bmp = try { [ThrottleTray.Ui]::SmallIcon($Path) } catch { $null }
-        if (-not $bmp) { if ($key -eq '*') { return '' } else { return (Get-CpuIconKey '') } }
-        $script:cpuIcons.Images.Add($key, $bmp)
+        if (-not $bmp) { if ($key -eq '*') { return '' } else { return (Get-AppIconKey '') } }
+        $script:appIcons.Images.Add($key, $bmp)
     }
     $key
+}
+
+# A running app's program file, by name (its own function so the README picture can use examples).
+function Get-AppPath([string]$App) { [ThrottleTray.Processor]::PathOfApp($App) }
+
+# A Network list row's icon. Until the app's path is known (the Processor engine sees a new
+# program within a second) it gets the plain program icon, and the next refresh tries again.
+function Set-RowIcon($Item, [string]$App) {
+    if ($Item.ImageKey -and $Item.ImageKey -ne '*') { return }
+    $key = Get-AppIconKey (Get-AppPath $App)
+    if ($Item.ImageKey -ne $key) { $Item.ImageKey = $key }
 }
 
 function Test-CpuFolded([int]$Kind) { $script:CpuGroupKeys[$Kind] -in @($script:cfg.CpuFolded) }
@@ -816,7 +829,7 @@ function Update-CpuList {
             } elseif ($item.Group -ne $group) { $item.Group = $group }   # e.g. it opened or closed its window
             $path = [string]$a.Path
             if (-not $item.ImageKey -or ($path -and $script:cpuIconPath[$key] -ne $path)) {
-                $item.ImageKey = Get-CpuIconKey $path
+                $item.ImageKey = Get-AppIconKey $path
                 $script:cpuIconPath[$key] = $path
             }
             Set-Cell $item 1 (Format-Cpu $a.Cpu) ([double]$a.Cpu)
@@ -1343,9 +1356,15 @@ function Show-App {
     $searchPanel.Controls.Add($lblMatches)
     $script:lblMatches = $lblMatches
 
+    # Apps' icons, shared by the Network and Processor lists.
+    $script:appIcons = New-Object Windows.Forms.ImageList
+    $script:appIcons.ColorDepth = 'Depth32Bit'
+    $script:appIcons.ImageSize = New-Object Drawing.Size(16, 16)
+
     $list = New-Object Windows.Forms.ListView
     $list.View = 'Details'; $list.FullRowSelect = $true; $list.MultiSelect = $true
     $list.HideSelection = $false; $list.Dock = 'Fill'
+    $list.SmallImageList = $script:appIcons
     $widths = 240, 90, 90, 115, 95, 100, 160
     for ($i = 0; $i -lt $script:Columns.Count; $i++) {
         $col = $list.Columns.Add($script:Columns[$i], $widths[$i])
@@ -1515,10 +1534,7 @@ function Show-App {
         [void]$cpuList.Groups.Add($g)
         $g
     })
-    $script:cpuIcons = New-Object Windows.Forms.ImageList
-    $script:cpuIcons.ColorDepth = 'Depth32Bit'
-    $script:cpuIcons.ImageSize = New-Object Drawing.Size(16, 16)
-    $cpuList.SmallImageList = $script:cpuIcons
+    $cpuList.SmallImageList = $script:appIcons
     # Windows Forms adds the groups to a new list only after HandleCreated: the next refresh sets them up.
     $cpuList.Add_HandleCreated({ $script:cpuGroupsSet = $false })
     [ThrottleTray.Ui]::DoubleBuffer($cpuList)
