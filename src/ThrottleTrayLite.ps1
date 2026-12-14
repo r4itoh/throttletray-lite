@@ -5,7 +5,8 @@
   The Processor tab sets apps' priority, CPU cores and efficiency mode, balances busy background
   apps, and can switch the power plan while the game runs.
   Normally started by ThrottleTrayLite.exe (from the Start menu, or in the tray at sign-in).
-  Settings live in %ProgramData%\ThrottleTray Lite\settings.json.
+  Settings live in %ProgramData%\ThrottleTray Lite\settings.json. It updates itself from this
+  project's GitHub releases (see "updates" below; it can be turned off in the tray menu).
   Live speeds, the speed test, the Processor tab's engine and list sorting come from NetMonitor.cs
   (built into the exe).
 
@@ -46,6 +47,14 @@ $script:cpuIconPath    = @{}                        # lower-case exe name -> the
 $script:PriorityClasses = [ordered]@{ Idle = 0x40; BelowNormal = 0x4000; Normal = 0x20; AboveNormal = 0x8000; High = 0x80 }
 $script:PriorityLabels = [ordered]@{ '' = "Don't change"; Idle = 'Low'; BelowNormal = 'Below normal'; Normal = 'Normal'; AboveNormal = 'Above normal'; High = 'High' }
 $script:LassoConfig    = Join-Path $env:ProgramData 'ProcessLasso\config\prolasso.ini'
+# Updates (see "updates" below)
+$script:UpdateRepo     = 'r4itoh/throttletray-lite'
+$script:UpdateApi      = "https://api.github.com/repos/$($script:UpdateRepo)/releases/latest"
+$script:UpdateDownloads = "https://github.com/$($script:UpdateRepo)/releases/download/"   # installers come only from here
+$script:UpdateEvery    = [TimeSpan]::FromHours(6)
+$script:UpdateFirstWait = [TimeSpan]::FromMinutes(2)
+$script:AppVersion     = ''
+$script:canUpdate      = $false                     # installing updates needs admin rights
 
 # ---------------------------------------------------------------- helpers
 
@@ -98,7 +107,8 @@ function Read-Config {
     # back to afterwards, kept here so it's put back even if ThrottleTray Lite was closed meanwhile.
     $cfg = [pscustomobject]@{ PriorityApp = 'VALORANT-Win64-Shipping.exe'; TagPriority = $true; Rules = @()
                               PoolDownMbps = 0.0; PoolUpMbps = 0.0; PoolTestedAt = ''
-                              CpuRules = @(); AutoBalance = $true; GamePlan = ''; PlanBefore = ''; CpuFolded = @('windows') }
+                              CpuRules = @(); AutoBalance = $true; GamePlan = ''; PlanBefore = ''; CpuFolded = @('windows')
+                              AutoUpdate = $true; UpdateCheckedAt = ''; UpdateTried = ''; UpdateFailed = '' }
     if (Test-Path -LiteralPath $script:ConfigPath) {
         try {
             $j = Get-Content -LiteralPath $script:ConfigPath -Raw | ConvertFrom-Json
@@ -116,6 +126,8 @@ function Read-Config {
             if ($null -ne $j.AutoBalance) { $cfg.AutoBalance = [bool]$j.AutoBalance }
             if ($j.GamePlan) { $cfg.GamePlan = [string]$j.GamePlan }
             if ($j.PlanBefore) { $cfg.PlanBefore = [string]$j.PlanBefore }
+            if ($null -ne $j.AutoUpdate) { $cfg.AutoUpdate = [bool]$j.AutoUpdate }
+            foreach ($k in 'UpdateCheckedAt', 'UpdateTried', 'UpdateFailed') { if ($j.$k) { $cfg.$k = [string]$j.$k } }
             if ($null -ne $j.CpuFolded) { $folded = @($j.CpuFolded | ForEach-Object { [string]$_ }); $cfg.CpuFolded = @($script:CpuGroupKeys | Where-Object { $_ -in $folded }) }
             $cfg.CpuRules = @(foreach ($r in @($j.CpuRules)) {
                 if (-not ($r -and $r.App)) { continue }
@@ -137,7 +149,9 @@ function Save-Config($Cfg) {
     $out = [ordered]@{ PriorityApp = $Cfg.PriorityApp; TagPriority = [bool]$Cfg.TagPriority; Rules = @($Cfg.Rules)
                        PoolDownMbps = [double]$Cfg.PoolDownMbps; PoolUpMbps = [double]$Cfg.PoolUpMbps; PoolTestedAt = [string]$Cfg.PoolTestedAt
                        CpuRules = @($Cfg.CpuRules); AutoBalance = [bool]$Cfg.AutoBalance; GamePlan = [string]$Cfg.GamePlan; PlanBefore = [string]$Cfg.PlanBefore
-                       CpuFolded = @($Cfg.CpuFolded) }
+                       CpuFolded = @($Cfg.CpuFolded)
+                       AutoUpdate = [bool]$Cfg.AutoUpdate; UpdateCheckedAt = [string]$Cfg.UpdateCheckedAt
+                       UpdateTried = [string]$Cfg.UpdateTried; UpdateFailed = [string]$Cfg.UpdateFailed }
     ConvertTo-Json -InputObject $out -Depth 4 | Set-Content -LiteralPath $script:ConfigPath -Encoding UTF8
 }
 
@@ -1184,6 +1198,284 @@ function Show-CpuRules {
     try { [void]$dlg.ShowDialog($script:form) } finally { $script:rulesView = $null; $dlg.Dispose() }
 }
 
+# ---------------------------------------------------------------- updates
+# Unless "Update automatically" is off (tray menu), the app looks at this project's latest GitHub
+# release 2 minutes after it starts and then every 6 hours. A newer version's installer is
+# downloaded to the settings folder (only administrators can change files there) and checked
+# against the SHA-256 GitHub lists for it. Once the game isn't running and the window isn't open,
+# it runs with /update: that closes this copy, installs, and starts the new version in the tray.
+# Limits stay on meanwhile (they're Windows policies). Nothing is sent but the requests themselves.
+
+# This copy's version, from ThrottleTrayLite.exe ('' when the script runs without it).
+function Get-AppVersion {
+    $exe = Join-Path $script:AppDir 'ThrottleTrayLite.exe'
+    try { if (Test-Path -LiteralPath $exe) { return ([string](Get-Item -LiteralPath $exe).VersionInfo.ProductVersion).Trim() } } catch { }
+    ''
+}
+
+# Whether version $New is newer than $Old (semantic versions; 1.6.0-beta.1 is older than 1.6.0).
+# An unknown version is never older, so a copy that can't tell its version never updates.
+function Test-NewerVersion([string]$New, [string]$Old) {
+    $re = '^v?(\d{1,9})\.(\d{1,9})\.(\d{1,9})(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$'
+    if ($New -notmatch $re) { return $false }
+    $n = [version]('{0}.{1}.{2}' -f $Matches[1], $Matches[2], $Matches[3]); $nPre = [string]$Matches[4]
+    if ($Old -notmatch $re) { return $false }
+    $o = [version]('{0}.{1}.{2}' -f $Matches[1], $Matches[2], $Matches[3]); $oPre = [string]$Matches[4]
+    if ($n -ne $o) { return $n -gt $o }
+    [bool]$oPre -and -not $nPre
+}
+
+function Get-UpdateDir { Join-Path (Split-Path -Parent $script:ConfigPath) 'Update' }
+function Get-UpdateAgent { "ThrottleTrayLite/$(if ($script:AppVersion) { $script:AppVersion } else { '0' })" }
+function Get-ReleasePage([string]$Version) { "https://github.com/$($script:UpdateRepo)/releases/tag/v$Version" }
+
+function Get-Sha256($Data) {   # bytes, or an open file
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { -join ($sha.ComputeHash($Data) | ForEach-Object { $_.ToString('x2') }) } finally { $sha.Dispose() }
+}
+
+# Reads GitHub's answer about the latest release: its version, whether it's newer than this copy,
+# and where its installer is and what its SHA-256 must be. Throws, in plain words, if something's off.
+function Read-UpdateRelease([byte[]]$Json) {
+    $rel = [Text.Encoding]::UTF8.GetString($Json) | ConvertFrom-Json
+    $version = ([string]$rel.tag_name) -replace '^v', ''
+    $u = [pscustomobject]@{ Version = $version; Newer = $false; Url = ''; Hash = ''; Setup = ''; Page = '' }
+    if ($rel.draft -or $rel.prerelease -or $version -notmatch '^\d{1,9}\.\d{1,9}\.\d{1,9}$') { return $u }   # full releases only
+    $u.Page = Get-ReleasePage $version
+    $u.Newer = Test-NewerVersion $version $script:AppVersion
+    if (-not $u.Newer) { return $u }
+    $asset = @($rel.assets | Where-Object { $_.name -eq 'ThrottleTrayLite-Setup.exe' }) | Select-Object -First 1
+    if (-not $asset) { throw "Version $version has no installer on GitHub yet." }
+    $u.Url = [string]$asset.browser_download_url
+    if (-not $u.Url.StartsWith($script:UpdateDownloads, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Version $version's installer isn't on this project's GitHub page, so it wasn't used."
+    }
+    # The SHA-256 GitHub worked out for the file, or else the one in the release notes.
+    $u.Hash = if ([string]$asset.digest -match '^sha256:([0-9a-f]{64})$') { $Matches[1].ToLowerInvariant() }
+              elseif ([string]$rel.body -match 'SHA-256 of ThrottleTrayLite-Setup\.exe:\W*([0-9a-f]{64})') { $Matches[1].ToLowerInvariant() }
+              else { throw "Version $version's installer has no SHA-256 listed, so it can't be checked." }
+    $u
+}
+
+# Empties and re-creates the download folder: administrators and Windows can change it, everyone
+# can read it. (Its parent, the settings folder, is set up the same way by the installer.)
+function New-UpdateFolder([string]$Dir) {
+    if (Test-Path -LiteralPath $Dir) { Remove-Item -LiteralPath $Dir -Recurse -Force }
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($r in @(('S-1-5-32-544', 'FullControl'), ('S-1-5-18', 'FullControl'), ('S-1-5-32-545', 'ReadAndExecute'))) {
+        $sid = New-Object Security.Principal.SecurityIdentifier($r[0])
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sid, $r[1], 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+    }
+    [void][IO.Directory]::CreateDirectory($Dir, $acl)
+}
+
+# Checks a downloaded installer and keeps it for Start-UpdateInstall.
+function Save-UpdateSetup($Update, [byte[]]$Data) {
+    if ((Get-Sha256 $Data) -ne $Update.Hash) { throw "The downloaded installer doesn't match the SHA-256 GitHub lists for it, so it wasn't used." }
+    $dir = Get-UpdateDir
+    New-UpdateFolder $dir
+    $file = Join-Path $dir "ThrottleTrayLite-Setup-$($Update.Version).exe"
+    [IO.File]::WriteAllBytes($file, $Data)
+    $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($file)
+    if ($info.ProductName -ne 'ThrottleTray Lite' -or ([string]$info.ProductVersion).Trim() -ne $Update.Version) {
+        Remove-Item -LiteralPath $file -Force
+        throw "The downloaded installer isn't ThrottleTray Lite $($Update.Version), so it wasn't used."
+    }
+    $Update.Setup = $file
+}
+
+# Starts a check (one at a time). -Manual: the user asked, so say what was found.
+function Start-UpdateCheck([switch]$Manual) {
+    if ($Manual) { $script:updateManual = $true }
+    if ($script:updateFetch) { Update-UpdateMenu; return }
+    if (-not $script:AppVersion) {
+        if ($Manual) { $script:updateManual = $false; Show-Message "This copy of ThrottleTray Lite doesn't know its version, so it can't update. Install it with ThrottleTrayLite-Setup.exe." }
+        return
+    }
+    $script:updateFetchFor = $null
+    $script:updateFetch = [ThrottleTray.Download]::Start($script:UpdateApi, (Get-UpdateAgent), 'application/vnd.github+json', 1MB)
+    $script:nextUpdateCheck = [DateTime]::UtcNow + $script:UpdateEvery
+    if ($script:canUpdate) {
+        $script:cfg.UpdateCheckedAt = [DateTime]::UtcNow.ToString('o')
+        try { Save-Config $script:cfg } catch { }
+    }
+    Update-UpdateMenu
+}
+
+# A download of the check finished: read the release, then download its installer if it's newer
+# (and this copy can install it), then check that.
+function Complete-UpdateFetch {
+    $fetch = $script:updateFetch; $u = $script:updateFetchFor
+    $script:updateFetch = $null; $script:updateFetchFor = $null
+    try {
+        if ($fetch.Error) { throw $fetch.Error }
+        if (-not $u) {
+            $u = Read-UpdateRelease $fetch.Data
+            if ($u.Newer -and $script:canUpdate) {
+                $script:updateFetchFor = $u
+                $script:updateFetch = [ThrottleTray.Download]::Start($u.Url, (Get-UpdateAgent), 'application/octet-stream', 20MB)
+                return
+            }
+        } else {
+            Save-UpdateSetup $u $fetch.Data
+        }
+        $script:updateError = ''
+        Complete-UpdateCheck $u
+    } catch {
+        $script:updateError = $_.Exception.Message
+        $script:nextUpdateCheck = [DateTime]::UtcNow.AddHours(1)
+        $manual = $script:updateManual; $script:updateManual = $false
+        Update-UpdateMenu
+        if ($manual) { Show-Message "Couldn't check for updates: $($script:updateError)" 'Warning' }
+    }
+}
+
+function Complete-UpdateCheck($u) {
+    $manual = $script:updateManual; $script:updateManual = $false
+    $script:updatePending = if ($u.Newer) { $u } else { $null }
+    Update-UpdateMenu
+    if (-not $manual) { return }   # Invoke-UpdateTick installs it when the time is right
+    if (-not $u.Newer) { Show-Message "You have the latest version, $($script:AppVersion)."; return }
+    $q = "ThrottleTray Lite $($u.Version) is out (you have $($script:AppVersion))."
+    if (-not $u.Setup) {
+        if (Show-Question "$q`n`nUpdating needs administrator rights. Open its download page?") { Open-Page $u.Page }
+        return
+    }
+    if (Show-Question "$q`n`nUpdate now? ThrottleTray Lite closes for a few seconds and comes back in the tray. Your limits stay on.") {
+        Invoke-UpdateInstall $u -Manual
+    } else {
+        $script:updateDeclined = $u.Version   # not on its own this time, then
+    }
+}
+
+# Runs a downloaded installer with /update. The file is checked again, and kept open so nothing can
+# change it, until the installer has started. The installer then closes this copy (Invoke-Signals).
+function Start-UpdateInstall($Update) {
+    $fs = [IO.File]::Open($Update.Setup, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        if ((Get-Sha256 $fs) -ne $Update.Hash) { throw 'the downloaded installer changed after it was checked.' }
+        $script:cfg.UpdateTried = $Update.Version   # the new version reads this to say how it went
+        Save-Config $script:cfg
+        $psi = New-Object Diagnostics.ProcessStartInfo($Update.Setup, '/update')
+        $psi.UseShellExecute = $false
+        $psi.WorkingDirectory = Split-Path -Parent $Update.Setup
+        $script:updateProcess = [Diagnostics.Process]::Start($psi)
+        Update-UpdateMenu
+    } catch {
+        $script:cfg.UpdateTried = ''
+        throw
+    } finally {
+        $fs.Dispose()
+    }
+}
+
+function Invoke-UpdateInstall($Update, [switch]$Manual) {
+    try { Start-UpdateInstall $Update }
+    catch {
+        $msg = "ThrottleTray Lite couldn't start the update to $($Update.Version): $($_.Exception.Message)"
+        if ($Manual) { $script:updatePending = $null; Update-UpdateMenu; Show-Message $msg 'Warning' }
+        else { Set-UpdateFailed $Update.Version $msg }
+    }
+}
+
+# An update didn't work: say so once, and don't try that version again on its own.
+function Set-UpdateFailed([string]$Version, [string]$Text) {
+    $script:cfg.UpdateTried = ''
+    $script:cfg.UpdateFailed = $Version
+    try { Save-Config $script:cfg } catch { }
+    $script:updatePending = $null
+    Update-UpdateMenu
+    Show-TrayNote "$Text To try again, right-click the tray icon and choose Check for updates." 'Warning'
+}
+
+# After an update the new version starts in the tray, and says once how it went (10 seconds in,
+# when the installer has written its log).
+function Show-UpdateResult {
+    $v = [string]$script:cfg.UpdateTried
+    if (-not $v -or -not $script:canUpdate) { return }
+    if ($v -eq $script:AppVersion) {
+        $script:cfg.UpdateTried = ''; $script:cfg.UpdateFailed = ''
+        try { Save-Config $script:cfg } catch { }
+        Show-TrayNote "Updated to $v. Click here to see what's new." 'Info' (Get-ReleasePage $v)
+    } else {
+        $why = ''
+        try { $why = [string](@(Get-Content -LiteralPath (Join-Path (Get-UpdateDir) 'setup.log') -ErrorAction Stop | Where-Object { $_ -like 'ERROR*' }) | Select-Object -First 1) } catch { }
+        Set-UpdateFailed $v ("ThrottleTray Lite couldn't update to $v." + $(if ($why) { " $($why -replace '^ERROR:\s*', '')" } else { '' }))
+    }
+}
+
+# Every second: the check's downloads, the next check, and installing a waiting update once the
+# game isn't running and the window isn't open.
+function Invoke-UpdateTick {
+    if ($script:updateResultDue -and [DateTime]::UtcNow -ge $script:updateResultDue) { $script:updateResultDue = $null; Show-UpdateResult }
+    if ($script:updateFetch) { if ($script:updateFetch.Done) { Complete-UpdateFetch }; return }
+    if ($script:updateProcess) {
+        # The installer closes this copy when it starts installing; ending with this copy still
+        # here means it couldn't.
+        if ($script:updateProcess.HasExited) {
+            $code = $script:updateProcess.ExitCode; $v = [string]$script:cfg.UpdateTried
+            $script:updateProcess = $null
+            Set-UpdateFailed $v "ThrottleTray Lite couldn't update to $v (its installer stopped with code $code)."
+        }
+        return
+    }
+    if (-not $script:canUpdate -or -not $script:cfg.AutoUpdate) { return }
+    if ([DateTime]::UtcNow -ge $script:nextUpdateCheck) { Start-UpdateCheck; return }
+    $u = $script:updatePending
+    if ($u -and $u.Setup -and $u.Version -ne $script:cfg.UpdateFailed -and $u.Version -ne $script:updateDeclined -and
+        -not $script:gameOn -and -not ($script:form -and $script:form.Visible)) {
+        Invoke-UpdateInstall $u
+    }
+}
+
+# When the first check is due: 2 minutes after start, but not sooner than 6 hours after the last one.
+function Initialize-UpdateSchedule {
+    $last = [DateTime]::MinValue
+    try { if ($script:cfg.UpdateCheckedAt) { $last = [DateTime]::Parse($script:cfg.UpdateCheckedAt, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() } } catch { }
+    $now = [DateTime]::UtcNow
+    $script:updateResultDue = $now.AddSeconds(10)
+    if ($last -gt $now) { $last = [DateTime]::MinValue }   # the clock was changed
+    $script:nextUpdateCheck = $now + $script:UpdateFirstWait
+    if ($last -ne [DateTime]::MinValue -and $last + $script:UpdateEvery -gt $script:nextUpdateCheck) { $script:nextUpdateCheck = $last + $script:UpdateEvery }
+}
+
+function Set-AutoUpdate([bool]$On) {
+    if ([bool]$script:cfg.AutoUpdate -eq $On) { return }
+    $script:cfg.AutoUpdate = $On
+    try { Save-Config $script:cfg } catch { }
+}
+
+# The tray menu's update item: Check for updates, or Update to x.y.z once one is waiting.
+function Update-UpdateMenu {
+    if (-not $script:miUpdate) { return }
+    $script:miUpdate.Text = if ($script:updateFetch -and $script:updateManual) { 'Checking for updates...' }
+                            elseif ($script:updatePending) { "Update to $($script:updatePending.Version)" }
+                            else { 'Check for updates' }
+    $script:miUpdate.Enabled = -not ($script:updateFetch -and $script:updateManual) -and -not $script:updateProcess
+}
+
+function Invoke-UpdateMenu {
+    $u = $script:updatePending
+    if (-not $u) { Start-UpdateCheck -Manual }
+    elseif ($u.Setup) { Invoke-UpdateInstall $u -Manual }
+    else { Open-Page $u.Page }
+}
+
+# A note from the tray icon (a notification; it never takes the focus). Clicking it opens $Page.
+function Show-TrayNote([string]$Text, [string]$Icon = 'Info', [string]$Page = '') {
+    if (-not $script:tray) { return }
+    $script:trayNotePage = $Page
+    $script:tray.ShowBalloonTip(10000, 'ThrottleTray Lite', $Text, [Windows.Forms.ToolTipIcon]$Icon)
+}
+
+# Opens one of this project's GitHub pages in the browser, as the signed-in user rather than as
+# administrator (Explorer hands it to the browser).
+function Open-Page([string]$Url) {
+    if (-not $Url -or -not $Url.StartsWith("https://github.com/$($script:UpdateRepo)/", [StringComparison]::OrdinalIgnoreCase)) { return }
+    try { Start-Process -FilePath (Join-Path $env:SystemRoot 'explorer.exe') -ArgumentList "`"$Url`"" } catch { }
+}
+
 # Quits the app the normal way, so FormClosing turns gaming limits and rules off.
 function Close-App {
     # Started in the tray, the window may never have been created, and Close() on it then only
@@ -1890,19 +2182,27 @@ function Show-App {
     })
     $script:cpuTimer = $cpuTimer
 
+    # Every second: update checks and installing a waiting update (see "updates").
+    Initialize-UpdateSchedule
+    $updateTimer = New-Object Windows.Forms.Timer
+    $updateTimer.Interval = 1000
+    $updateTimer.Add_Tick({ Invoke-UpdateTick })
+    $script:updateTimer = $updateTimer
+
     # Closing the window turns off the gaming-only limits and rules, puts calmed apps back and
     # the power plan back; 'Always' limits stay, and 'Always' rules stay on the apps they changed.
     $form.Add_FormClosing({
         $script:timer.Stop()
         $script:speedTimer.Stop()
         $script:cpuTimer.Stop()
+        $script:updateTimer.Stop()
         [ThrottleTray.NetMonitor]::Stop()
         if ($script:canEdit) {
             try { Push-CpuRules $false; [ThrottleTray.Processor]::RestoreCalmed() } catch { }
             try { Update-GamePlan $false } catch { }
             # Removing limits one at a time takes seconds. When the installer closes the app, it
             # skips this: an uninstall removes every limit itself, and an update's new version
-            # syncs them when it starts. (The installer waits only 10 seconds.)
+            # syncs them when it starts. (The installer waits 30 seconds at most.)
             if (-not $script:closingForSetup) {
                 try { Sync-Policies $script:cfg $false -DryRun:$script:dryRun | Out-Null } catch { }
             }
@@ -1942,9 +2242,19 @@ function Show-App {
     $tray.Icon = if (Test-Path -LiteralPath $script:IconPath) { New-Object Drawing.Icon($script:IconPath, [Windows.Forms.SystemInformation]::SmallIconSize) } else { [Drawing.SystemIcons]::Application }
     $menu = New-Object Windows.Forms.ContextMenuStrip
     [void]$menu.Items.Add('Open ThrottleTray Lite', $null, { Show-MainWindow })
+    [void]$menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
+    $script:miAutoUpdate = New-Object Windows.Forms.ToolStripMenuItem('Update automatically')
+    $script:miAutoUpdate.CheckOnClick = $true
+    $script:miAutoUpdate.Checked = [bool]$script:cfg.AutoUpdate
+    $script:miAutoUpdate.Enabled = [bool]$script:canUpdate
+    $script:miAutoUpdate.Add_CheckedChanged({ Set-AutoUpdate $script:miAutoUpdate.Checked })
+    [void]$menu.Items.Add($script:miAutoUpdate)
+    $script:miUpdate = $menu.Items.Add('Check for updates', $null, { Invoke-UpdateMenu })
+    [void]$menu.Items.Add((New-Object Windows.Forms.ToolStripSeparator))
     [void]$menu.Items.Add('Exit', $null, { Close-App })
     $tray.ContextMenuStrip = $menu
     $tray.Add_MouseClick({ param($s, $e) if ($e.Button -eq [Windows.Forms.MouseButtons]::Left) { Show-MainWindow } })
+    $tray.Add_BalloonTipClicked({ Open-Page $script:trayNotePage })
     $script:tray = $tray
     Update-Status
 
@@ -1968,7 +2278,9 @@ function Show-App {
     $speedTimer.Start()
     $cpuTimer.Start()
     $sig.Start()
+    $updateTimer.Start()
     $tray.Visible = $true
+    Update-UpdateMenu
     if (-not $script:Minimized) { $form.Show() }
     [Windows.Forms.Application]::Run($script:appContext)
 }
@@ -2020,6 +2332,8 @@ try {
     }
     $script:canEdit = $isAdmin -or [bool]$Snapshot
     $script:dryRun  = -not $isAdmin
+    $script:canUpdate = $isAdmin -and -not $Snapshot
+    $script:AppVersion = Get-AppVersion
     Add-Type -AssemblyName System.Windows.Forms, System.Drawing
     Initialize-Helpers
     Show-App

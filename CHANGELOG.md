@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-13
+
+### Added
+
+- **Automatic updates.** Every 6 hours (first 2 minutes after it starts) the app checks this
+  project's latest GitHub release. A newer version's installer is downloaded to
+  `%ProgramData%\ThrottleTray Lite\Update`, where only administrators can change files, and must
+  match the SHA-256 GitHub lists for it. It installs once your game isn't running and the window is
+  in the tray, takes about 10 seconds, and the app comes back in the tray with your limits still on.
+  A notification says when it's done, or why it couldn't.
+- Tray menu: **Update automatically** (on by default; off means the app never contacts GitHub on
+  its own) and **Check for updates**, which asks before installing.
+- Installer switch `/update`, which the app uses: no window, keeps the start-with-Windows choice,
+  starts the app again in the tray (also if the install went wrong), and leaves a log.
+
+### Changed
+
+- The installer waits up to 30 seconds, instead of 10, for the app to close when asked. With a
+  game running the app can take 7 to 9 seconds to close, which came close to the old limit.
+
 ## [1.5.1] - 2026-12-13
 
 ### Changed
@@ -151,7 +171,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `ThrottleTrayLite-Setup.exe` installer: Start menu entry, optional start with Windows, and
   uninstall from Settings > Apps.
 
-[Unreleased]: https://github.com/r4itoh/throttletray-lite/compare/v1.5.1...HEAD
+[Unreleased]: https://github.com/r4itoh/throttletray-lite/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/r4itoh/throttletray-lite/compare/v1.5.1...v1.6.0
 [1.5.1]: https://github.com/r4itoh/throttletray-lite/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/r4itoh/throttletray-lite/compare/v1.4.2...v1.5.0
 [1.4.2]: https://github.com/r4itoh/throttletray-lite/compare/v1.4.1...v1.4.2

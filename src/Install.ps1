@@ -6,12 +6,15 @@
              registers it in Settings > Apps, and (optionally) starts it in the tray at sign-in.
   Uninstall: removes all of that, every limit the app set, and its settings, and puts the power
              plan back if the app had switched it for a game.
+  Update:    the app updating itself: installs like above, keeps the start-with-Windows choice,
+             and starts the app again in the tray (also if something went wrong).
 #>
 param(
     [switch]$Uninstall,
     [string]$SetupExe,
     [switch]$StartWithWindows,
     [switch]$Launch,
+    [switch]$Update,
     [string]$Version = '0.0.0'   # passed in by Setup.exe, from the VERSION file at build time
 )
 
@@ -34,11 +37,12 @@ function Stop-AppCopies {
     $running = @(Get-Process | Where-Object { $_.Id -ne $PID -and $_.Path -and $_.Path.StartsWith("$dest\", [StringComparison]::OrdinalIgnoreCase) })
     if ($running.Count -eq 0) { return }
     # Ask it to close first (1.4.0 and later listen for this), so it puts calmed apps and the power
-    # plan back and takes its tray icon away. Whatever is still running after 10 seconds is ended.
+    # plan back and takes its tray icon away. Whatever is still running after 30 seconds is ended.
+    # (It usually takes a second or two; with a game running, up to about 10.)
     try {
         $exitSignal = [Threading.EventWaitHandle]::OpenExisting('Local\ThrottleTrayLite.Exit')
         [void]$exitSignal.Set(); $exitSignal.Dispose()
-        for ($i = 0; $i -lt 40 -and @($running | Where-Object { -not $_.HasExited }).Count; $i++) { Start-Sleep -Milliseconds 250 }
+        for ($i = 0; $i -lt 120 -and @($running | Where-Object { -not $_.HasExited }).Count; $i++) { Start-Sleep -Milliseconds 250 }
     } catch { }
     $running | Where-Object { -not $_.HasExited } | Stop-Process -Force -ErrorAction SilentlyContinue
     # A force-closed app can't stop its live-speed event session, so stop it here.
@@ -70,6 +74,7 @@ function Remove-Folder([string]$Path) {
 }
 
 try {
+    if ($Update) { $StartWithWindows = [bool](Get-ScheduledTask -TaskName $appName -ErrorAction SilentlyContinue) }
     Stop-AppCopies
 
     if ($Uninstall) {
@@ -141,4 +146,10 @@ try {
     "Installed $appName $version."
 } catch {
     "ERROR: $($_.Exception.Message)"
+} finally {
+    # An update: start the app again in the tray. If the install went wrong, that's the old
+    # version, which then says the update didn't work.
+    if ($Update -and -not $Uninstall -and (Test-Path -LiteralPath $exe)) {
+        try { Start-Process -FilePath $exe -ArgumentList '/startup' -WorkingDirectory $dest } catch { }
+    }
 }

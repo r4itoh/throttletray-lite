@@ -607,6 +607,61 @@ namespace ThrottleTray
         public long CacheBytes;
     }
 
+    // A download on a background thread, for the update check, so the window never waits on the
+    // network. The app polls Done, then reads Data or Error. file:// works too (the tests use it).
+    public sealed class Download
+    {
+        public volatile bool Done;
+        public byte[] Data;
+        public string Error = "";
+
+        public static Download Start(string url, string userAgent, string accept, int maxBytes)
+        {
+            Download d = new Download();
+            Thread t = new Thread(() => d.Run(url, userAgent, accept, maxBytes));
+            t.IsBackground = true;   // never keeps the app open
+            t.Start();
+            return d;
+        }
+
+        void Run(string url, string userAgent, string accept, int maxBytes)
+        {
+            try
+            {
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;   // GitHub needs TLS 1.2
+                WebRequest req = WebRequest.Create(url);
+                req.Timeout = 30000;
+                HttpWebRequest http = req as HttpWebRequest;
+                if (http != null)
+                {
+                    http.UserAgent = userAgent;
+                    http.Accept = accept;
+                    http.ReadWriteTimeout = 30000;
+                }
+                using (WebResponse resp = req.GetResponse())
+                using (Stream s = resp.GetResponseStream())
+                using (MemoryStream ms = new MemoryStream())
+                {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = s.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        ms.Write(buf, 0, n);
+                        if (ms.Length > maxBytes) throw new IOException("The download was bigger than expected.");
+                    }
+                    Data = ms.ToArray();
+                }
+            }
+            catch (WebException ex)
+            {
+                HttpWebResponse r = ex.Response as HttpWebResponse;
+                Error = r != null ? "GitHub answered " + (int)r.StatusCode + " (" + r.StatusDescription + ")." : ex.Message;
+            }
+            catch (Exception ex) { Error = ex.Message; }
+            finally { Done = true; }
+        }
+    }
+
     // The Processor tab: processor use per app (read the way Task Manager reads it), per-app rules
     // for priority, CPU cores and efficiency mode, and auto-balance, which lowers a busy background
     // app to Below normal while the processor is overloaded and puts it back once things calm

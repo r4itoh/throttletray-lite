@@ -193,6 +193,12 @@ static class Setup
         get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), AppName); }
     }
 
+    // Where the app downloads updates (only administrators can change it); /update leaves its log here.
+    public static string UpdateDir
+    {
+        get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), AppName, "Update"); }
+    }
+
     static bool IsAdmin()
     {
         return new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
@@ -218,6 +224,7 @@ static class Setup
         bool silent = Has(args, "/silent");
         bool uninstall = Has(args, "/uninstall");
         bool fromTemp = Has(args, "/fromtemp");
+        bool update = Has(args, "/update");
 
         int snap = Array.FindIndex(args, a => string.Equals(a, "/snapshot", StringComparison.OrdinalIgnoreCase));
         if (snap >= 0 && snap + 1 < args.Length) return Snapshot(args[snap + 1]);
@@ -252,7 +259,7 @@ static class Setup
                     MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
                 return 1;
             string log;
-            bool ok = RunInstaller(true, false, false, out log);
+            bool ok = RunInstaller(true, false, false, false, out log);
             if (fromTemp) MoveFileEx(self, null, 4);   // MOVEFILE_DELAY_UNTIL_REBOOT: clean up this temp copy
             if (!silent)
                 MessageBox.Show(ok ? "ThrottleTray Lite was removed." : "Uninstall hit a problem:\n\n" + log, AppName + " Uninstall",
@@ -260,10 +267,21 @@ static class Setup
             return ok ? 0 : 2;
         }
 
+        if (update)
+        {
+            // The app updating itself (its Start-UpdateInstall). Keep this flag working in every
+            // later version: older copies of the app run the new installer with it. No window; it
+            // keeps the start-with-Windows choice, starts the app again in the tray, and leaves a log.
+            string log;
+            bool ok = RunInstaller(false, false, false, true, out log);
+            try { if (Directory.Exists(UpdateDir)) File.WriteAllText(Path.Combine(UpdateDir, "setup.log"), log); } catch { }
+            return ok ? 0 : 2;
+        }
+
         if (silent)
         {
             string log;
-            return RunInstaller(false, !Has(args, "/nostartup"), Has(args, "/launch"), out log) ? 0 : 2;
+            return RunInstaller(false, !Has(args, "/nostartup"), Has(args, "/launch"), false, out log) ? 0 : 2;
         }
 
         Application.Run(new SetupForm());
@@ -271,7 +289,7 @@ static class Setup
     }
 
     // Unpacks the app and Install.ps1 to a temp folder and runs Install.ps1 inside this process.
-    public static bool RunInstaller(bool uninstall, bool startWithWindows, bool launch, out string log)
+    public static bool RunInstaller(bool uninstall, bool startWithWindows, bool launch, bool update, out string log)
     {
         string work = Path.Combine(Path.GetTempPath(), "ThrottleTrayLite-Setup-" + Guid.NewGuid().ToString("N").Substring(0, 8));
         StringBuilder lines = new StringBuilder();
@@ -300,6 +318,7 @@ static class Setup
                     if (uninstall) ps.AddParameter("Uninstall");
                     if (startWithWindows) ps.AddParameter("StartWithWindows");
                     if (launch) ps.AddParameter("Launch");
+                    if (update) ps.AddParameter("Update");
                     foreach (PSObject o in ps.Invoke())
                     {
                         string line = o == null ? "" : o.ToString();
@@ -431,7 +450,7 @@ class SetupForm : Form
         Thread t = new Thread(() =>
         {
             string log;
-            bool ok = Setup.RunInstaller(false, startup, launch, out log);
+            bool ok = Setup.RunInstaller(false, startup, launch, false, out log);
             BeginInvoke((Action)(() => Finish(ok, log, startup)));
         });
         t.IsBackground = true;

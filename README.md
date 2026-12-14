@@ -20,13 +20,27 @@ Chrome and Spotify are selected to get the same limit.*
 ## Download
 
 **[Download ThrottleTrayLite-Setup.exe](https://github.com/r4itoh/throttletray-lite/releases/latest/download/ThrottleTrayLite-Setup.exe)**
-(Windows 10 or 11, about 270 KB). All versions are on the [Releases](https://github.com/r4itoh/throttletray-lite/releases) page.
+(Windows 10 or 11, about 290 KB). All versions are on the [Releases](https://github.com/r4itoh/throttletray-lite/releases) page.
 
 1. Run the file and click **Yes** when Windows asks for administrator rights.
 2. Click **Install**.
 
 The installer isn't code-signed, so Windows may show **"Windows protected your PC"**. Click
 **More info**, then **Run anyway**. Only download it from this repo's Releases page.
+
+### Updates
+
+From 1.6.0 on, ThrottleTray Lite keeps itself up to date. Every 6 hours it checks this repo's
+latest release. When there's a newer version, it downloads the installer and checks it against the
+SHA-256 that GitHub lists for it. Then it waits until your game isn't running and the window is
+closed to the tray, and installs it. That takes about 10 seconds, and the app comes back in the
+tray on its own. Your limits stay on throughout. A notification says when it's done; click it to
+see what's new.
+
+Right-click the tray icon for **Update automatically** (on by default) and **Check for updates**.
+With **Update automatically** off, the app doesn't contact GitHub at all until you click **Check
+for updates**. Version 1.5.1 and older can't update themselves: install 1.6.0 once with the
+installer above.
 
 ## Using it
 
@@ -175,6 +189,12 @@ settings and every limit it set.
   `%ProgramData%\ThrottleTray Lite\settings.json`.
 - The app installs to `C:\Program Files\ThrottleTray Lite`. "Start with Windows" is a scheduled
   task that runs it in the tray at sign-in with admin rights, so you don't get a prompt every time.
+- Update checks ask GitHub's API for this repo's latest release, sending nothing but the request
+  itself (its user agent is `ThrottleTrayLite/<version>`). Only full releases count, and only an
+  installer from this repo's Releases page is used. It's downloaded to
+  `%ProgramData%\ThrottleTray Lite\Update`, where only administrators can change files, and must
+  match the SHA-256 GitHub lists for it and say it's ThrottleTray Lite of that version. The file
+  is checked again, and held open so nothing can change it, until it has started.
 - The app itself is a PowerShell and Windows Forms script ([src/ThrottleTrayLite.ps1](src/ThrottleTrayLite.ps1))
   that runs inside a small C# exe, so it shows up as ThrottleTray Lite rather than PowerShell.
 
@@ -193,6 +213,9 @@ Installer switches:
 - `/silent` installs without a window.
   - Add `/nostartup` to skip starting with Windows.
   - Add `/launch` to open the app afterwards.
+- `/update` is what the app uses to update itself. It installs without a window, keeps the
+  start-with-Windows choice, starts the app again in the tray, and leaves a log in
+  `%ProgramData%\ThrottleTray Lite\Update\setup.log`.
 - `"C:\Program Files\ThrottleTray Lite\Uninstall.exe" /uninstall /silent` removes it without asking.
 
 ## Versions and releases
